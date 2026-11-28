@@ -39,6 +39,7 @@ const SUGGESTIONS = [
 
 const TOOL_LABEL: Record<string, string> = {
   find_animals:      'looked through the herd',
+  herd_status:       'went down the whole breeding herd',
   calving_schedule:  'checked the calving book',
   owner_bill:        'added up an owner\'s quarter',
   find_contact:      'looked up a number',
@@ -49,6 +50,11 @@ const TOOL_LABEL: Record<string, string> = {
   propose_reminder:  'drafted a reminder',
   propose_expense:   'drafted an expense',
   propose_treatment: 'drafted a treatment',
+  propose_record_preg_check:  'drafted a pregnancy check',
+  propose_record_preg_checks: 'drafted a round of pregnancy checks',
+  propose_update_animal:      'drafted a change to an animal',
+  propose_sell_animal:        'drafted a sale',
+  propose_delete_animal:      'drafted a record deletion',
 }
 
 export function RancherChat({

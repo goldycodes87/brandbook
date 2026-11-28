@@ -68,6 +68,38 @@ export function resolveRange(text: string, today: string): { start: string; end:
     return { start: today, end: end.toISOString().slice(0, 10), label: `the next ${days[1]} days` }
   }
 
+  // Weeks and months, because "next 12 months" is how a calving question is
+  // actually asked and this used to answer it with "I could not read that as a
+  // time period" — which reads as a broken assistant, not a narrow parser.
+  const weeks = t.match(/^next\s+(\d+)\s+weeks?$/)
+  if (weeks) {
+    const end = new Date(`${today}T00:00:00Z`)
+    end.setUTCDate(end.getUTCDate() + Number(weeks[1]) * 7)
+    return { start: today, end: end.toISOString().slice(0, 10), label: `the next ${weeks[1]} weeks` }
+  }
+
+  const months = t.match(/^next\s+(\d+)\s+months?$/)
+  if (months) {
+    const end = new Date(`${today}T00:00:00Z`)
+    end.setUTCMonth(end.getUTCMonth() + Number(months[1]))
+    return { start: today, end: end.toISOString().slice(0, 10), label: `the next ${months[1]} months` }
+  }
+
+  if (t === 'next year' || t === 'the next year' || t === 'next 12 months') {
+    const end = new Date(`${today}T00:00:00Z`)
+    end.setUTCFullYear(end.getUTCFullYear() + 1)
+    return { start: today, end: end.toISOString().slice(0, 10), label: 'the next 12 months' }
+  }
+
+  if (t === 'this year') {
+    return { start: `${thisYear}-01-01`, end: `${thisYear}-12-31`, label: String(thisYear) }
+  }
+
+  const year = t.match(/^(\d{4})$/)
+  if (year) {
+    return { start: `${year[1]}-01-01`, end: `${year[1]}-12-31`, label: year[1] }
+  }
+
   const q = t.match(/^q([1-4])(?:\s+(\d{4}))?$/)
   if (q) {
     const year = q[2] ? Number(q[2]) : thisYear
@@ -186,12 +218,26 @@ const findAnimals: RancherTool = {
 
     const limit = Math.min(Math.max(num(input.limit) ?? 50, 1), 200)
 
+    // A named tag searches the whole book; everything else defaults to what is
+    // on the ground.
+    //
+    // This used to force status=active always, so asking after a specific tag
+    // that had been sold came back "Nothing matched those filters" — which
+    // reads as "no such animal". Steer #77 was sold, and that is exactly what
+    // happened: find_animals said he did not exist while animal_detail found
+    // him in the same breath. Somebody asking about one tag by number wants
+    // that animal whatever became of it.
+    const askedStatus = asAnimalStatus(str(input.status))
+    const byTag = Boolean(str(input.tag))
+
     let q = supabase
       .from('animals')
       .select('tag_number, name, sex, breed, dob, status, ear_tag_color, cull_flagged_at, cull_reason, owner_id')
-      .eq('status', asAnimalStatus(str(input.status)) ?? 'active')
       .order('tag_number')
       .limit(limit)
+
+    if (askedStatus)           q = q.eq('status', askedStatus)
+    else if (!byTag)           q = q.eq('status', 'active')
 
     if (ownerId)               q = q.eq('owner_id', ownerId)
     const wantedSex = asAnimalSex(str(input.sex).toLowerCase())
@@ -212,6 +258,9 @@ const findAnimals: RancherTool = {
         sex:    a.sex,
         breed:  a.breed,
         dob:    a.dob,
+        // Returned so a sold or harvested animal cannot be read back as if it
+        // were still on the ground.
+        status: a.status,
         tag_color: a.ear_tag_color,
         on_cull_list: Boolean(a.cull_flagged_at),
         cull_reason:  a.cull_reason || null,
@@ -411,22 +460,58 @@ const animalDetail: RancherTool = {
       'and whether it is inside a drug withdrawal period right now.',
     input_schema: {
       type: 'object',
-      properties: { tag: { type: 'string', description: 'The tag number.' } },
+      properties: {
+        tag: { type: 'string', description: 'The tag number.' },
+        ear_tag_color: {
+          type: 'string',
+          description: 'Which one, when two animals share a tag number — e.g. "Yellow", "Green".',
+        },
+      },
       required: ['tag'],
     },
   },
   async run(input, ctx) {
     const supabase = createAdminClient()
     const tag = str(input.tag).replace(/^#/, '')
+    const wantColor = str(input.ear_tag_color).trim().toLowerCase()
 
-    const { data: animalRow } = await supabase
+    // Two animals can carry the same number in different tag colours, and the
+    // ranch has such a pair right now (45 Yellow cow and 45 Green calf).
+    //
+    // This used to be .maybeSingle(), which errors on more than one row and
+    // hands back null — and the null was read as "no such animal". So a
+    // duplicate tag did not make RancherAI ask which one, it made BOTH animals
+    // invisible: "No animal with tag 45" while find_animals was listing 45 in
+    // the same turn. Fetch them all and let the colour decide, or ask.
+    const { data: animalRows, error: lookupError } = await supabase
       .from('animals')
       .select('id, tag_number, name, sex, breed, dob, status, owner_id, ear_tag_color, cull_flagged_at, cull_reason, notes')
       .ilike('tag_number', tag)
-      .maybeSingle()
+      .limit(10)
 
-    const animal = animalRow as Record<string, unknown> | null
-    if (!animal) return { note: `No animal with tag ${tag}.` }
+    if (lookupError) return { error: lookupError.message }
+
+    const matches = (animalRows ?? []) as Array<Record<string, unknown>>
+    if (matches.length === 0) return { note: `No animal with tag ${tag}.` }
+
+    const picked = matches.length === 1
+      ? matches[0]
+      : matches.find(m => String(m.ear_tag_color ?? '').toLowerCase() === wantColor)
+
+    if (!picked) {
+      return {
+        note: `More than one animal carries tag ${tag}. Ask which one, by tag colour.`,
+        candidates: matches.map(m => ({
+          tag:       m.tag_number,
+          tag_color: m.ear_tag_color,
+          sex:       m.sex,
+          name:      m.name || null,
+          status:    m.status,
+        })),
+      }
+    }
+
+    const animal = picked
 
     const [owner, weights, health, repro] = await Promise.all([
       animal.owner_id
@@ -466,6 +551,148 @@ const animalDetail: RancherTool = {
       withdrawal: inWithdrawal.length
         ? { clear: false, until: inWithdrawal.map(h => `${h.drug_name} until ${h.withdrawal_clear_date}`) }
         : { clear: true },
+    }
+  },
+}
+
+/**
+ * Where every breeding female stands, in one call.
+ *
+ * This exists because of what "which cows came up open?" used to cost. There
+ * was no herd-wide view, so the model did the only thing it could: find_animals
+ * to get the tags, then animal_detail once per animal. Eleven cows and two
+ * heifers meant fourteen round trips, each one a full model turn, and the
+ * answer took forty seconds. Asked at a chute that is not an answer at all.
+ *
+ * Two queries, no matter how big the herd: the animals, then every breeding
+ * event belonging to them, reduced per animal here.
+ */
+const herdStatus: RancherTool = {
+  spec: {
+    name: 'herd_status',
+    description:
+      'Where the whole breeding herd stands in one call: for every animal, the latest pregnancy check and ' +
+      'what it said, when she was last bred and to whom, and when she is due. ' +
+      'USE THIS — not animal_detail one animal at a time — for any question about several animals: ' +
+      "'which cows are open', 'who is bred', 'what is due in May', 'who needs rebreeding'. " +
+      'Only reach for animal_detail when the question is about one named animal.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        owner: { type: 'string', description: "Owner name as the rancher said it. Omit for the whole herd." },
+        sex:   { type: 'string', description: "Narrow to one class, e.g. 'cow', 'heifer'. Omit for every breeding female." },
+        repro: {
+          type: 'string',
+          enum: ['open', 'confirmed', 'unchecked', 'any'],
+          description:
+            "Filter on the LATEST check: 'open' came up empty, 'confirmed' is bred, " +
+            "'unchecked' has never been checked. Defaults to any.",
+        },
+      },
+    },
+  },
+  async run(input) {
+    const supabase = createAdminClient()
+
+    let ownerId: string | null = null
+    let ownerName = ''
+    if (str(input.owner)) {
+      const { match, candidates } = await matchOwner(supabase, str(input.owner))
+      if (!match) {
+        return candidates.length
+          ? { animals: [], note: `More than one owner matches "${str(input.owner)}"`, candidates: candidates.map(ownerLabel) }
+          : { animals: [], note: `No owner matches "${str(input.owner)}"` }
+      }
+      ownerId = match.id
+      ownerName = ownerLabel(match)
+    }
+
+    let q = supabase
+      .from('animals')
+      .select('id, tag_number, name, sex, status, ear_tag_color, owner_id, cull_flagged_at, cull_reason')
+      .eq('status', 'active')
+      .order('tag_number')
+      .limit(500)
+
+    if (ownerId) q = q.eq('owner_id', ownerId)
+
+    const wantedSex = asAnimalSex(str(input.sex).toLowerCase())
+    if (wantedSex) q = q.eq('sex', wantedSex)
+    // No sex given means the breeding females, which is who a pregnancy
+    // question is ever about. A steer has no preg check to report.
+    else q = q.in('sex', ['cow', 'heifer'])
+
+    const { data: animalRows, error } = await q
+    if (error) return { error: error.message }
+
+    const animals = (animalRows ?? []) as Array<Record<string, unknown>>
+    if (animals.length === 0) return { count: 0, animals: [], note: 'Nothing matched those filters.' }
+
+    const ids = animals.map(a => a.id as string)
+
+    const [{ data: eventRows }, { data: ownerRows }] = await Promise.all([
+      supabase
+        .from('reproduction_events')
+        .select('animal_id, event_date, event_type, preg_check_result, expected_calving_date, sire_name_text')
+        .in('animal_id', ids)
+        .order('event_date', { ascending: false }),
+      supabase.from('grazing_owners').select('id, name, company_name, owner_name'),
+    ])
+
+    const events = (eventRows ?? []) as Array<{
+      animal_id: string; event_date: string; event_type: string
+      preg_check_result: string | null; expected_calving_date: string | null; sire_name_text: string | null
+    }>
+
+    const ownersById = new Map(
+      ((ownerRows ?? []) as Array<{ id: string; name: string | null; company_name: string | null; owner_name: string | null }>)
+        .map(o => [o.id, ownerLabel(o)]),
+    )
+
+    // Events arrive newest first, so the first of each kind per animal is the
+    // latest one.
+    const latest = new Map<string, { check?: typeof events[number]; bred?: typeof events[number] }>()
+    for (const e of events) {
+      const slot = latest.get(e.animal_id) ?? {}
+      if (e.event_type === 'preg_check' && !slot.check) slot.check = e
+      if (e.event_type === 'bred'       && !slot.bred)  slot.bred  = e
+      latest.set(e.animal_id, slot)
+    }
+
+    const wanted = str(input.repro).toLowerCase() || 'any'
+
+    const rows = animals.map(a => {
+      const slot  = latest.get(a.id as string) ?? {}
+      const check = slot.check
+      const bred  = slot.bred
+      return {
+        tag:       a.tag_number,
+        tag_color: a.ear_tag_color,
+        name:      a.name || null,
+        sex:       a.sex,
+        owner:     a.owner_id ? (ownersById.get(a.owner_id as string) ?? 'unknown owner') : 'the home ranch',
+        last_preg_check:        check ? { on: check.event_date, result: check.preg_check_result } : null,
+        last_bred:              bred  ? { on: bred.event_date, sire: bred.sire_name_text } : null,
+        // Taken from whichever event carries one; a check can supersede the
+        // date the breeding predicted.
+        expected_calving_date:  check?.expected_calving_date ?? bred?.expected_calving_date ?? null,
+        on_cull_list: Boolean(a.cull_flagged_at),
+        cull_reason:  a.cull_reason || null,
+      }
+    })
+
+    const filtered = rows.filter(r => {
+      if (wanted === 'any')       return true
+      if (wanted === 'unchecked') return r.last_preg_check === null
+      return r.last_preg_check?.result === wanted
+    })
+
+    return {
+      count: filtered.length,
+      owner: ownerName || 'the whole herd',
+      filter: wanted === 'any' ? undefined : wanted,
+      animals: filtered,
+      note: filtered.length === 0 ? 'Nothing matched those filters.' : undefined,
     }
   },
 }
@@ -689,6 +916,7 @@ export const RANCHER_TOOLS: RancherTool[] = [
   ownerBill,
   findContact,
   animalDetail,
+  herdStatus,
   expenseSummary,
   listReminders,
   searchSires,

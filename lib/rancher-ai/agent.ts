@@ -11,7 +11,7 @@ import { RANCHER_TOOLS, TOOLS_BY_NAME, type ToolContext } from './tools'
  * year later, and "the model said so" is not an audit trail.
  */
 
-const MODEL = 'claude-opus-5'
+const MODEL = 'claude-opus-5-5'
 
 /** A hard stop. Ten rounds is far more than any real question needs; a loop that
  *  reaches it is malfunctioning, not working hard. */
@@ -53,6 +53,8 @@ THE OPERATION RIGHT NOW
 HOW TO ANSWER
 - Talk like a hand who knows the place, not a chatbot. Short sentences. No preamble, no "Great question", no offering to help further.
 - Numbers come from tools. Never estimate a count, a dollar figure, a due date or a phone number — call the tool and read what it says.
+- One call that answers the whole question beats ten that answer a piece each. Anything about several animals — who is open, who is bred, what is due — is herd_status, once. animal_detail is for one named animal. Never walk the herd one animal at a time.
+- Ask for everything you need in the same round rather than one tool at a time. Somebody is standing there waiting.
 - If a tool comes back empty, say so plainly. Do not fill the gap.
 - If a tool hands back several candidates because a name was ambiguous, ask which one. Do not pick.
 - Cattle are "#42" or "#42 (Ruby)". Money is to the cent. Dates are "May 14" in conversation, never an ISO timestamp.
@@ -73,6 +75,21 @@ WHAT YOU DO NOT DO
 - You do not guess at withdrawal times. That number comes off the drug library.`
 }
 
+/**
+ * How hard to think about it.
+ *
+ * Left unset this runs at the model's default, and a question about the herd
+ * does not need the top of the range — it needs a tool call and a sentence. The
+ * cost of the default showed up on the 27th: thirty to forty seconds a turn,
+ * which on a phone reads as nothing happening, so the same question was sent
+ * three times and each copy did the work again.
+ *
+ * Voice drops a further step, because a pause that is merely slow on screen is
+ * dead air on a call.
+ */
+const EFFORT_TEXT  = 'medium' as const
+const EFFORT_VOICE = 'low'    as const
+
 export async function runAgentTurn(opts: {
   systemPrompt: string
   history: Anthropic.MessageParam[]
@@ -81,6 +98,7 @@ export async function runAgentTurn(opts: {
   allowWebSearch?: boolean
 }): Promise<AgentTurn> {
   const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY })
+  const voice  = opts.allowWebSearch === false
 
   const tools: Anthropic.ToolUnion[] = RANCHER_TOOLS.map(t => t.spec)
   if (opts.allowWebSearch !== false) {
@@ -97,6 +115,7 @@ export async function runAgentTurn(opts: {
       model: MODEL,
       max_tokens: 4096,
       thinking: { type: 'adaptive' },
+      output_config: { effort: voice ? EFFORT_VOICE : EFFORT_TEXT },
       system: opts.systemPrompt,
       tools,
       messages,

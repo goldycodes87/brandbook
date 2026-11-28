@@ -1,5 +1,12 @@
 export const dynamic = 'force-dynamic'
 
+/**
+ * Stated rather than inherited. A turn here is a model call per round of tool
+ * use, and leaving the ceiling to the platform default means the limit that
+ * cuts a long answer off is one nobody chose and nobody can see.
+ */
+export const maxDuration = 300
+
 import { NextRequest, NextResponse } from 'next/server'
 import type Anthropic from '@anthropic-ai/sdk'
 import { createAdminClient } from '@/lib/supabase/admin'

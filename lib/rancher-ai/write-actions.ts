@@ -105,27 +105,48 @@ async function resolveAnimal(tag: string): Promise<
   | { error: string }
 > {
   const supabase = createAdminClient()
-  const needle = tag.replace(/^#/, '').trim()
+
+  // A tag colour may be said along with the number — "45 yellow" — because two
+  // animals can carry the same number in different colours and the ranch has
+  // such a pair right now. Without this the only honest answer was "45 matches
+  // more than one animal: #45, #45", which names no way to choose between them.
+  const COLORS = ['yellow', 'green', 'white', 'red', 'blue', 'orange', 'pink', 'purple', 'black']
+  const spoken = tag.replace(/^#/, '').trim()
+  const colorHit = COLORS.find(c => new RegExp(`(^|\\s)${c}$`, 'i').test(spoken))
+  const needle = (colorHit ? spoken.slice(0, spoken.length - colorHit.length) : spoken).trim()
   if (!needle) return { error: 'Which animal?' }
 
   const { data } = await supabase
     .from('animals')
-    .select('id, tag_number, name, sex, status')
+    .select('id, tag_number, name, sex, status, ear_tag_color')
     .or(`tag_number.ilike.${needle},name.ilike.%${needle}%`)
     .limit(6)
 
-  const rows = (data ?? []) as Array<{
-    id: string; tag_number: string; name: string | null; sex: string | null; status: string | null
+  let rows = (data ?? []) as Array<{
+    id: string; tag_number: string; name: string | null; sex: string | null
+    status: string | null; ear_tag_color: string | null
   }>
 
   if (rows.length === 0) return { error: `No animal matching "${tag}".` }
+
+  if (colorHit) {
+    const byColor = rows.filter(r => (r.ear_tag_color ?? '').toLowerCase() === colorHit.toLowerCase())
+    if (byColor.length === 1) return { animal: byColor[0] }
+    if (byColor.length > 1) rows = byColor
+  }
 
   const exact = rows.filter(r => r.tag_number.toLowerCase() === needle.toLowerCase())
   if (exact.length === 1) return { animal: exact[0] }
   if (rows.length === 1)  return { animal: rows[0] }
 
-  const list = rows.map(r => `#${r.tag_number}${r.name ? ` (${r.name})` : ''}`).join(', ')
-  return { error: `"${tag}" matches more than one animal: ${list}. Which one?` }
+  // Colour included, since with a duplicate number it is the only thing that
+  // tells them apart.
+  const candidates = exact.length > 1 ? exact : rows
+  const list = candidates
+    .map(r => `#${r.tag_number}${r.ear_tag_color ? ` ${r.ear_tag_color}` : ''}` +
+              `${r.name ? ` (${r.name})` : ''}${r.sex ? ` — ${r.sex}` : ''}`)
+    .join(', ')
+  return { error: `"${tag}" matches more than one animal: ${list}. Which one? Say the tag colour.` }
 }
 
 const label = (a: { tag_number: string; name: string | null }) =>
@@ -336,6 +357,110 @@ const createAnimal: WriteAction = {
       confirmation: `Added #${tag} to the herd.`,
       table: 'animals',
       rowId: (data as { id: string }).id,
+    }
+  },
+}
+
+/**
+ * Remove an animal that should never have been in the book.
+ *
+ * This is narrower than it sounds, deliberately. Deleting an animals row
+ * cascades into thirteen tables — sales, weights, health_events,
+ * reproduction_events, beef_inventory among them — and sets lease_expenses
+ * .animal_id to null, so a billed expense loses the animal it was billed for.
+ * Deleting a cow that was sold last year does not tidy the records, it destroys
+ * the evidence behind an invoice somebody already paid.
+ *
+ * So: a delete is for a duplicate or a typo caught the same day. Anything with
+ * history attached is refused, with the history named, and pointed at a status
+ * change instead — which is what "this animal is gone" nearly always means.
+ */
+const deleteAnimal: WriteAction = {
+  name: 'delete_animal',
+  tier: 'operations',
+  description:
+    'Delete an animal record that was entered by mistake — a duplicate, or a wrong tag typed in. ' +
+    'This is NOT how an animal leaves the herd: sold, butchered, died or transferred are all ' +
+    'update_animal or sell_animal, which keep the record and its history. ' +
+    'Refuses to delete anything that already has weights, health, breeding or sale records against it.',
+  input: {
+    tag:    TAG,
+    reason: S('Why this record should not exist. Required — it goes in the log.'),
+  },
+  required: ['tag', 'reason'],
+
+  async prepare(input) {
+    const found = await resolveAnimal(str(input.tag) ?? '')
+    if ('error' in found) return { error: found.error }
+
+    const reason = str(input.reason)
+    if (!reason) return { error: 'Why is it being deleted? That goes in the log.' }
+
+    const supabase = createAdminClient()
+    const id = found.animal.id
+
+    // Counted before proposing, so the refusal happens while there is still
+    // somebody in the conversation to redirect — not after a yes.
+    const [weights, health, repro, sales, expenses, calves] = await Promise.all([
+      supabase.from('weights').select('id', { count: 'exact', head: true }).eq('animal_id', id),
+      supabase.from('health_events').select('id', { count: 'exact', head: true }).eq('animal_id', id),
+      supabase.from('reproduction_events').select('id', { count: 'exact', head: true }).eq('animal_id', id),
+      supabase.from('sales').select('id', { count: 'exact', head: true }).eq('animal_id', id),
+      supabase.from('lease_expenses').select('id', { count: 'exact', head: true }).eq('animal_id', id),
+      supabase.from('animals').select('id', { count: 'exact', head: true }).eq('dam_id', id),
+    ])
+
+    const held: string[] = []
+    if (weights.count)  held.push(`${weights.count} weight${weights.count === 1 ? '' : 's'}`)
+    if (health.count)   held.push(`${health.count} health event${health.count === 1 ? '' : 's'}`)
+    if (repro.count)    held.push(`${repro.count} breeding record${repro.count === 1 ? '' : 's'}`)
+    if (sales.count)    held.push(`${sales.count} sale record${sales.count === 1 ? '' : 's'}`)
+    if (expenses.count) held.push(`${expenses.count} billed expense${expenses.count === 1 ? '' : 's'}`)
+    if (calves.count)   held.push(`${calves.count} calf/calves out of her`)
+
+    if (held.length > 0) {
+      return {
+        error:
+          `${label(found.animal)} has ${held.join(', ')} against it, and deleting the animal would take all of ` +
+          `that with it. If the animal is gone, set its status instead — sold, harvested, deceased or ` +
+          `transferred — which keeps the history.`,
+      }
+    }
+
+    return {
+      summary: `DELETE ${label(found.animal)} permanently — ${reason}. No records attached; this cannot be undone.`,
+      payload: { animal_id: id, label: label(found.animal), reason },
+    }
+  },
+
+  async execute(payload, ctx) {
+    if (!isUuid(payload.animal_id)) return { error: 'That animal reference is not valid' }
+    const supabase = db(ctx)
+    const id = payload.animal_id as string
+
+    // Re-checked at write time rather than trusted from the payload. A
+    // proposal can sit on screen while somebody else records a weight against
+    // the same animal, and the count that mattered is the one at the moment of
+    // deletion.
+    const [weights, health, repro, sales] = await Promise.all([
+      supabase.from('weights').select('id', { count: 'exact', head: true }).eq('animal_id', id),
+      supabase.from('health_events').select('id', { count: 'exact', head: true }).eq('animal_id', id),
+      supabase.from('reproduction_events').select('id', { count: 'exact', head: true }).eq('animal_id', id),
+      supabase.from('sales').select('id', { count: 'exact', head: true }).eq('animal_id', id),
+    ])
+
+    const total = (weights.count ?? 0) + (health.count ?? 0) + (repro.count ?? 0) + (sales.count ?? 0)
+    if (total > 0) {
+      return { error: 'Records were attached to that animal since this was proposed. Nothing was deleted.' }
+    }
+
+    const { error } = await supabase.from('animals').delete().eq('id', id)
+    if (error) return { error: error.message }
+
+    return {
+      confirmation: `Deleted ${str(payload.label) ?? 'that animal'}. It is gone for good.`,
+      table: 'animals',
+      rowId: null,
     }
   },
 }
@@ -790,9 +915,33 @@ const recordPregCheck: WriteAction = {
     if (!result || !['confirmed', 'open', 'recheck'].includes(result)) return { error: 'That result is not valid' }
     if (!isDate(payload.event_date)) return { error: 'A preg check needs a real date' }
 
-    const supabase = db(ctx)
-    const animalId = payload.animal_id as string
+    return applyPregCheck(
+      db(ctx),
+      payload.animal_id as string,
+      result,
+      payload.event_date as string,
+      str(payload.notes),
+    )
+  },
+}
 
+/**
+ * One pregnancy check, written with all of its consequences.
+ *
+ * Pulled out of record_preg_check so the whole-herd version can reuse it rather
+ * than grow a second copy. A preg check is not one insert — an open result has
+ * to undo a confirmed one's forward-looking marks — and two implementations of
+ * that would drift, with the drift showing up as a cow still on the calving
+ * schedule months after she was found empty.
+ */
+async function applyPregCheck(
+  supabase: ReturnType<typeof createAdminClient>,
+  animalId: string,
+  result: string,
+  eventDate: string,
+  notes: string | null,
+): Promise<Executed> {
+  {
     // The breeding this check belongs to, for its expected calving date.
     const { data: bredRow } = await supabase
       .from('reproduction_events')
@@ -807,10 +956,10 @@ const recordPregCheck: WriteAction = {
     const { data, error } = await supabase.from('reproduction_events').insert({
       animal_id: animalId,
       event_type: 'preg_check',
-      event_date: payload.event_date as string,
+      event_date: eventDate,
       preg_check_result: result,
       expected_calving_date: result === 'confirmed' ? due : null,
-      notes: str(payload.notes),
+      notes,
     }).select('id').single()
 
     if (error) return { error: error.message }
@@ -872,6 +1021,127 @@ const recordPregCheck: WriteAction = {
         : 'Recorded for recheck — she is off the calving schedule until you check again.',
       table: 'reproduction_events',
       rowId: (data as { id: string }).id,
+    }
+  }
+}
+
+/**
+ * A whole round of preg checking, in one proposal.
+ *
+ * The single-animal version is the right shape for "41 is bred". It is the
+ * wrong shape for the thing that actually happens, which is a vet going down
+ * the line and a list coming back: four open, the rest carrying. One at a time
+ * that is four separate proposals and four separate taps, and the ranch gave up
+ * on it on the 27th — three attempts, nothing recorded.
+ *
+ * Every animal is resolved before anything is written, so a list with one bad
+ * tag in it is refused whole rather than half-applied.
+ */
+const recordPregChecks: WriteAction = {
+  name: 'record_preg_checks',
+  tier: 'operations',
+  description:
+    'Record a whole round of pregnancy checks at once. Use this whenever MORE THAN ONE animal was checked — ' +
+    '"we preg checked today, 2, 36 and 43 are open, the rest are bred". ' +
+    'Each entry is one animal and its own result, so a mixed round goes in as one proposal.',
+  input: {
+    checks: {
+      type: 'array',
+      description: 'One entry per animal checked.',
+      items: {
+        type: 'object',
+        properties: {
+          tag:    TAG,
+          result: EN(['confirmed', 'open', 'recheck'], 'Result for this animal.'),
+        },
+        required: ['tag', 'result'],
+      },
+    },
+    event_date: D('Date checked. Defaults to today.'),
+    notes:      S('Notes applied to every entry. Optional.'),
+  },
+  required: ['checks'],
+
+  async prepare(input, ctx) {
+    const raw = Array.isArray(input.checks) ? input.checks : null
+    if (!raw || raw.length === 0) return { error: 'Which animals, and what did each one come up?' }
+    if (raw.length > 100) return { error: 'That is more than one round. Break it up.' }
+
+    const when = input.event_date == null ? ctx.today : input.event_date
+    if (!isDate(when)) return { error: `"${input.event_date}" is not a date I can use.` }
+
+    const entries: Array<{ animal_id: string; result: string; label: string }> = []
+    const seen = new Set<string>()
+
+    for (const item of raw) {
+      const row = (item ?? {}) as Record<string, unknown>
+      const tag = str(row.tag)
+      const result = str(row.result)
+      if (!tag) return { error: 'One of those entries has no tag on it.' }
+      if (!result || !['confirmed', 'open', 'recheck'].includes(result)) {
+        return { error: `Confirmed, open or recheck for #${tag}?` }
+      }
+
+      const found = await resolveAnimal(tag)
+      if ('error' in found) return { error: found.error }
+
+      // The same animal twice with two answers is a misheard list, not an
+      // instruction. Better to ask than to let the last one silently win.
+      if (seen.has(found.animal.id)) {
+        return { error: `${label(found.animal)} is in that list twice. Which result is right?` }
+      }
+      seen.add(found.animal.id)
+
+      entries.push({ animal_id: found.animal.id, result, label: label(found.animal) })
+    }
+
+    const say = (r: string) => entries.filter(e => e.result === r).map(e => e.label).join(', ')
+    const parts = (['open', 'confirmed', 'recheck'] as const)
+      .filter(r => entries.some(e => e.result === r))
+      .map(r => `${r}: ${say(r)}`)
+
+    return {
+      summary: `Preg checks on ${when} — ${parts.join('; ')}`,
+      payload: { entries, event_date: when, notes: str(input.notes) },
+    }
+  },
+
+  async execute(payload, ctx) {
+    const entries = Array.isArray(payload.entries)
+      ? (payload.entries as Array<{ animal_id: string; result: string; label: string }>)
+      : []
+    if (entries.length === 0) return { error: 'There is nothing in that round to record' }
+    if (!isDate(payload.event_date)) return { error: 'A preg check needs a real date' }
+
+    const supabase = db(ctx)
+    const notes = str(payload.notes)
+
+    // Sequential on purpose. Each one reads the animal's own breeding history
+    // and clears her reminders; running them together would have several
+    // writers on the reminders table for no gain on a list this size.
+    const failed: string[] = []
+    let saved = 0
+    for (const e of entries) {
+      if (!isUuid(e.animal_id) || !['confirmed', 'open', 'recheck'].includes(e.result)) {
+        failed.push(e.label ?? 'one entry')
+        continue
+      }
+      const out = await applyPregCheck(supabase, e.animal_id, e.result, payload.event_date as string, notes)
+      if ('error' in out) failed.push(`${e.label} (${out.error})`)
+      else saved++
+    }
+
+    if (saved === 0) return { error: `None of those saved: ${failed.join('; ')}` }
+
+    const openCount = entries.filter(e => e.result === 'open').length
+    return {
+      confirmation:
+        `Recorded ${saved} check${saved === 1 ? '' : 's'} on ${payload.event_date}` +
+        `${openCount > 0 ? `, ${openCount} open` : ''}.` +
+        `${failed.length ? ` Did not save: ${failed.join('; ')}.` : ''}`,
+      table: 'reproduction_events',
+      // A round is many rows; there is no single one to point the log at.
+      rowId: null,
     }
   },
 }
@@ -1347,11 +1617,11 @@ const draftQuarterlyInvoice: WriteAction = {
 
 export const WRITE_ACTIONS: readonly WriteAction[] = [
   // Animals
-  updateAnimal, createAnimal, recordWeight, sellAnimal, cullAnimal,
+  updateAnimal, createAnimal, recordWeight, sellAnimal, cullAnimal, deleteAnimal,
   // Health
   createTreatment, createHealthEvent,
   // Reproduction
-  recordBreeding, recordPregCheck, recordCalving, recordWeaning,
+  recordBreeding, recordPregCheck, recordPregChecks, recordCalving, recordWeaning,
   // Day to day
   createReminder, dismissReminder, createExpense,
   // Billing — drafts and reversals. Nothing here sends.
