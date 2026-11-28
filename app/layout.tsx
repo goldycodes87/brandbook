@@ -1,5 +1,5 @@
 import type { Metadata, Viewport } from 'next'
-import { Barlow_Condensed, Inter, JetBrains_Mono } from 'next/font/google'
+import { Barlow_Condensed, Inter } from 'next/font/google'
 import './globals.css'
 import { ServiceWorkerRegistrar } from '@/components/pwa/ServiceWorkerRegistrar'
 
@@ -15,11 +15,16 @@ const inter = Inter({
   weight: ['400', '500', '600'],
 })
 
-const jetbrainsMono = JetBrains_Mono({
-  variable: '--font-jetbrains-mono',
-  subsets: ['latin'],
-  weight: ['400', '500', '600'],
-})
+// JetBrains Mono used to be fetched here too. next/font/google downloads the
+// face at BUILD time, so Google Fonts being slow or unreachable does not
+// degrade the page — it fails the build. It did exactly that three times
+// (7600a4f, 7aa9881, 6e8cd5e), each one a module-not-found on the generated
+// jetbrains_mono CSS, and the last of those stranded a month of work.
+//
+// The display and UI faces stay: they are the brand, and a fallback for them
+// would be visible on every screen. The mono face sets invoice numbers and tag
+// entry boxes, which a system monospace does just as well, so it is a plain
+// font stack in globals.css now and nothing is fetched for it.
 
 export const metadata: Metadata = {
   title: 'Brand Book',
@@ -46,7 +51,7 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
   return (
     <html
       lang="en"
-      className={`${barlowCondensed.variable} ${inter.variable} ${jetbrainsMono.variable}`}
+      className={`${barlowCondensed.variable} ${inter.variable}`}
     >
       <head>
         <link rel="manifest" href="/manifest.json" />

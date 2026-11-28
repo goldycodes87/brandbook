@@ -91,7 +91,16 @@
 
   --font-display: var(--font-barlow-condensed), 'Barlow Condensed', sans-serif;
   --font-ui:      var(--font-inter), 'Inter', sans-serif;
-  --font-mono:    var(--font-jetbrains-mono), 'JetBrains Mono', monospace;
+  /* No var() in here on purpose. JetBrains Mono used to be fetched from Google
+     Fonts at build time by next/font/google, and that fetch failing is what
+     killed three production builds (7600a4f, 7aa9881, 6e8cd5e) — the same
+     module-not-found on the generated font CSS each time. The mono face sets
+     invoice numbers and tag entry boxes; it is not worth a build-time network
+     dependency, so it is a plain stack now and uses the face if the device has
+     it. Note an undefined var() inside a font list invalidates the WHOLE
+     declaration rather than skipping that one entry, which is why the variable
+     had to come out of here and not just out of layout.tsx. */
+  --font-mono:    'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
 *,*::before,*::after { box-sizing: border-box; }
