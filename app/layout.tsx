@@ -1,30 +1,53 @@
 import type { Metadata, Viewport } from 'next'
-import { Barlow_Condensed, Inter } from 'next/font/google'
+import localFont from 'next/font/local'
 import './globals.css'
 import { ServiceWorkerRegistrar } from '@/components/pwa/ServiceWorkerRegistrar'
 
-const barlowCondensed = Barlow_Condensed({
+/**
+ * The three faces, served from this repository.
+ *
+ * They used to come from next/font/google, which downloads them while the app
+ * is BUILDING. That is the part that catches people out: Google Fonts being
+ * slow or unreachable does not degrade a page, it fails the build. JetBrains
+ * Mono did exactly that three times — 7600a4f, 7aa9881 and 6e8cd5e — each one
+ * a module-not-found on the generated font CSS, each one after a build that had
+ * passed locally. The last of those stranded a month of work, because the
+ * upload-path commit was riding along with it.
+ *
+ * The files are in app/fonts, 184 KB for all six, pulled from the same
+ * fonts.gstatic.com URLs next/font/google was fetching. Nothing is downloaded
+ * at build time now, so a Google Fonts outage cannot stop a deploy.
+ *
+ * Barlow Condensed ships as four static weights because it has no variable
+ * version; Inter and JetBrains Mono are single variable files covering their
+ * whole range, which is both smaller and fewer files.
+ */
+
+const barlowCondensed = localFont({
+  src: [
+    { path: './fonts/barlow-condensed-400.woff2', weight: '400', style: 'normal' },
+    { path: './fonts/barlow-condensed-500.woff2', weight: '500', style: 'normal' },
+    { path: './fonts/barlow-condensed-600.woff2', weight: '600', style: 'normal' },
+    { path: './fonts/barlow-condensed-700.woff2', weight: '700', style: 'normal' },
+  ],
   variable: '--font-barlow-condensed',
-  subsets: ['latin'],
-  weight: ['400', '500', '600', '700'],
+  display: 'swap',
+  fallback: ['Barlow Condensed', 'Arial Narrow', 'sans-serif'],
 })
 
-const inter = Inter({
+const inter = localFont({
+  src: [{ path: './fonts/inter-variable.woff2', weight: '100 900', style: 'normal' }],
   variable: '--font-inter',
-  subsets: ['latin'],
-  weight: ['400', '500', '600'],
+  display: 'swap',
+  fallback: ['Inter', 'system-ui', 'sans-serif'],
 })
 
-// JetBrains Mono used to be fetched here too. next/font/google downloads the
-// face at BUILD time, so Google Fonts being slow or unreachable does not
-// degrade the page — it fails the build. It did exactly that three times
-// (7600a4f, 7aa9881, 6e8cd5e), each one a module-not-found on the generated
-// jetbrains_mono CSS, and the last of those stranded a month of work.
-//
-// The display and UI faces stay: they are the brand, and a fallback for them
-// would be visible on every screen. The mono face sets invoice numbers and tag
-// entry boxes, which a system monospace does just as well, so it is a plain
-// font stack in globals.css now and nothing is fetched for it.
+const jetbrainsMono = localFont({
+  src: [{ path: './fonts/jetbrains-mono-variable.woff2', weight: '100 800', style: 'normal' }],
+  variable: '--font-jetbrains-mono',
+  display: 'swap',
+  fallback: ['JetBrains Mono', 'ui-monospace', 'Menlo', 'monospace'],
+})
 
 export const metadata: Metadata = {
   title: 'Brand Book',
@@ -51,7 +74,7 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
   return (
     <html
       lang="en"
-      className={`${barlowCondensed.variable} ${inter.variable}`}
+      className={`${barlowCondensed.variable} ${inter.variable} ${jetbrainsMono.variable}`}
     >
       <head>
         <link rel="manifest" href="/manifest.json" />
