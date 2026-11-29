@@ -35,6 +35,24 @@ import { voidInvoice, deleteInvoice } from '@/lib/rancher-ai/billing-actions'
 
 // ─── Kit ──────────────────────────────────────────────────────────────────────
 
+/**
+ * What kind of thing an action does. Documentation, NOT a permission gate —
+ * nothing reads it, and that is deliberate rather than an oversight.
+ *
+ * It looks like a gate, which is the reason for this note. Anyone tempted to
+ * trust it should know that a billing_draft action is reachable on exactly the
+ * same terms as an operations one, and that this is currently harmless because
+ * of how the two admin permissions relate: canSeeBilling is a superset of
+ * canConfigure (admin roles get both; a CPA gets billing only). RancherAI is
+ * gated on canConfigure, so everybody who can reach it can already see billing.
+ * There is no user today who could draft an invoice here that they could not
+ * draft in the Billing screen.
+ *
+ * It stops being harmless the moment those two permissions diverge — if a role
+ * ever gets canConfigure without canSeeBilling, or a CPA is given RancherAI.
+ * Then this field has to start being enforced where the tools are assembled,
+ * and leaving it unread would be a real hole rather than a tidy label.
+ */
 export type ActionTier = 'operations' | 'billing_draft'
 
 export interface ActionContext {
