@@ -2,7 +2,7 @@ import type Anthropic from '@anthropic-ai/sdk'
 import { createAdminClient } from '@/lib/supabase/admin'
 import type { Update } from '@/lib/supabase/admin'
 import { asAnimalSex, asAnimalStatus } from '@/lib/db-enums'
-import { CALVING_LEAD_DAYS } from '@/lib/preg-check-followup'
+import { CALVING_LEAD_DAYS, GESTATION_DAYS } from '@/lib/preg-check-followup'
 // Taking an invoice back lives in its own file: these are the only actions the
 // assistant has that destroy something.
 import { voidInvoice, deleteInvoice } from '@/lib/rancher-ai/billing-actions'
@@ -845,7 +845,8 @@ const createHealthEvent: WriteAction = {
 
 // ─── Reproduction ─────────────────────────────────────────────────────────────
 
-const GESTATION_DAYS = 283
+// Gestation comes from preg-check-followup, which is also where the app's own
+// preg-check flow reads it. This file used to carry its own copy of 283.
 
 const recordBreeding: WriteAction = {
   name: 'record_breeding',

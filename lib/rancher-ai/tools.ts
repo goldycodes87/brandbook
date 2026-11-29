@@ -3,6 +3,7 @@ import { createAdminClient } from '@/lib/supabase/admin'
 import { buildAllocationReport } from '@/lib/expense-allocation-report'
 import { asAnimalSex, asAnimalStatus } from '@/lib/db-enums'
 import { WRITE_ACTIONS, toolSpecFor } from '@/lib/rancher-ai/write-actions'
+import { GESTATION_DAYS, CALVING_LEAD_DAYS } from '@/lib/preg-check-followup'
 
 /**
  * What RancherAI can actually do.
@@ -556,6 +557,94 @@ const animalDetail: RancherTool = {
 }
 
 /**
+ * Dates, worked out rather than looked up.
+ *
+ * Every other tool here reads a record. This one answers the question that has
+ * no record behind it yet: "if I breed her on the first, when does she calve",
+ * "what do I have to breed by to calve in March". There was nothing for that,
+ * and the prompt tells the model never to estimate a due date — so the honest
+ * outcomes were a refusal or a number it was told not to produce. Neither is
+ * much use to somebody planning a breeding season.
+ *
+ * It uses the ranch's own gestation length, the same constant the app writes
+ * into a record, so a date quoted in conversation matches the date that lands
+ * in the book afterwards. The optional override is there because gestation is
+ * a breed and an individual trait, not a universal 283 — a Brahman-influenced
+ * cow carries longer — and the rancher knows his herd better than a constant.
+ */
+const breedingDates: RancherTool = {
+  spec: {
+    name: 'breeding_dates',
+    description:
+      'Work out calving dates arithmetically, for an animal that may not be in the records at all. ' +
+      'Give bred_on to get the calving date and when to start watching her; give calve_by to get the ' +
+      'date she has to be bred. Use this for any "if I breed on…", "when is she due", "what do I need ' +
+      'to breed by…" question about a date that is not already recorded. ' +
+      'For a cow whose breeding IS on file, read her record with herd_status or animal_detail instead.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        bred_on:  { type: 'string', description: 'Date she was or would be bred, YYYY-MM-DD.' },
+        calve_by: { type: 'string', description: 'Target calving date, YYYY-MM-DD, to work backwards from.' },
+        gestation_days: {
+          type: 'number',
+          description: `Override the ranch default of ${GESTATION_DAYS} days. Only when the rancher gives one.`,
+        },
+      },
+    },
+  },
+  async run(input, ctx) {
+    const gestation = num(input.gestation_days) ?? GESTATION_DAYS
+    if (gestation < 240 || gestation > 320) {
+      return { error: `${gestation} days is not a cattle gestation. Did you mean something near ${GESTATION_DAYS}?` }
+    }
+
+    const isDate = (v: unknown) => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v)
+    const shift = (date: string, days: number) => {
+      const d = new Date(`${date}T00:00:00Z`)
+      d.setUTCDate(d.getUTCDate() + days)
+      return d.toISOString().slice(0, 10)
+    }
+    const daysBetween = (a: string, b: string) =>
+      Math.round((Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / 86_400_000)
+
+    const bredOn  = str(input.bred_on)
+    const calveBy = str(input.calve_by)
+
+    if (!bredOn && !calveBy) return { error: 'Give me either a breeding date or a target calving date.' }
+    if (bredOn && !isDate(bredOn))   return { error: `"${bredOn}" is not a date I can use. YYYY-MM-DD.` }
+    if (calveBy && !isDate(calveBy)) return { error: `"${calveBy}" is not a date I can use. YYYY-MM-DD.` }
+
+    if (bredOn) {
+      const due   = shift(bredOn, gestation)
+      const watch = shift(due, -CALVING_LEAD_DAYS)
+      const along = daysBetween(bredOn, ctx.today)
+      return {
+        bred_on: bredOn,
+        gestation_days: gestation,
+        calving_date: due,
+        start_watching: watch,
+        // Only meaningful once the breeding is in the past.
+        days_along_today: along >= 0 && along <= gestation ? along : null,
+        note: gestation === GESTATION_DAYS
+          ? `Using the ranch's ${GESTATION_DAYS}-day gestation.`
+          : `Using ${gestation} days rather than the ranch default of ${GESTATION_DAYS}.`,
+      }
+    }
+
+    const breedBy = shift(calveBy as string, -gestation)
+    return {
+      calve_by: calveBy,
+      gestation_days: gestation,
+      breed_by: breedBy,
+      start_watching: shift(calveBy as string, -CALVING_LEAD_DAYS),
+      already_passed: breedBy < ctx.today ? `That breeding date is already behind you (${breedBy}).` : undefined,
+      note: `Using ${gestation === GESTATION_DAYS ? `the ranch's ${GESTATION_DAYS}-day` : `${gestation}-day`} gestation.`,
+    }
+  },
+}
+
+/**
  * Where every breeding female stands, in one call.
  *
  * This exists because of what "which cows came up open?" used to cost. There
@@ -917,6 +1006,7 @@ export const RANCHER_TOOLS: RancherTool[] = [
   findContact,
   animalDetail,
   herdStatus,
+  breedingDates,
   expenseSummary,
   listReminders,
   searchSires,

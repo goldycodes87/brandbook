@@ -39,8 +39,16 @@ export interface PregCheckFollowupResult {
   problems: string[]
 }
 
-/** Days from breeding to calving. */
-const GESTATION_DAYS = 283
+/**
+ * Days from breeding to calving.
+ *
+ * Exported for the same reason CALVING_LEAD_DAYS is. 283 was written out by
+ * hand in six places — here, in RancherAI's write actions, in repro-status,
+ * and three times in the new-animal form — so changing the ranch's gestation
+ * length would have meant finding all six and the ones missed would have gone
+ * on quietly disagreeing. The two server-side copies now share this one.
+ */
+export const GESTATION_DAYS = 283
 /**
  * How far ahead of calving to raise the reminder.
  *
