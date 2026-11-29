@@ -1,19 +1,24 @@
-/* eslint-disable @typescript-eslint/ban-ts-comment -- see the banner below */
-// @ts-nocheck — QUARANTINED, NOT FIXED.
+// BROKEN AGAINST THE SCHEMA — the queries below, not the types.
 //
-// This file queries columns that do not exist: vet_cases.vet_invite_id,
-// vet_messages.vet_invite_id and .direction, treatment_plans.case_id. Every
-// one of those calls fails at runtime today, and has since the schema moved
-// under this code — the tables hold zero rows, which is the evidence.
+// This file asks for columns that do not exist. vet_cases has vet_id, not
+// vet_invite_id; vet_messages has sender_id/sender_role and no direction;
+// treatment_plans has no case_id, withdrawal_days or instructions. Every one
+// of those calls fails at runtime and has since the schema moved under this
+// code. vet_cases, vet_messages, treatment_plans and vet_invites all hold
+// zero rows and no profile has role=vet, which is the evidence: nothing has
+// ever run through here.
 //
-// It is NOT a rename. vet_messages has no vet column at all: it models a
-// per-animal thread with sender_id/sender_role, while this code wants a
-// per-vet inbox. Guessing a mapping would ship invented behaviour into the
-// portal a real vet is about to be handed.
+// It is not a rename. vet_cases.vet_id and vet_messages.sender_id are
+// foreign keys to profiles, while getVetSession() returns a portal_memberships
+// id — the portal was moved to portal_people and these tables were not. There
+// is no value this code could pass that the foreign key would accept, so the
+// fix is a migration plus a rebuild, not an edit. Guessing a mapping would
+// ship invented behaviour into a portal a real vet is meant to use.
 //
-// So the check is switched off here rather than the rest of the app going
-// unchecked to accommodate it. Delete this banner when the vet portal is
-// rebuilt against portal_people, and let the compiler list the work.
+// Each broken line carries its own @ts-expect-error rather than the file
+// carrying @ts-nocheck, so the REST of the file stays type-checked and a
+// directive starts erroring the moment its line is genuinely fixed. Delete
+// them as the rebuild lands and let the compiler list what is left.
 export const dynamic = 'force-dynamic'
 
 import { NextResponse } from 'next/server'
@@ -26,6 +31,7 @@ export async function GET() {
   const { count: vetCount } = await supabase
     .from('vet_messages')
     .select('id', { count: 'exact', head: true })
+    // @ts-expect-error -- vet_messages has no direction column; see the banner at the top of this file.
     .eq('direction', 'vet_to_rancher')
     .is('read_at', null)
 
