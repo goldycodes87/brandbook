@@ -104,11 +104,24 @@ async function fetchStatValue(supabase: any, key: string): Promise<number> {
         return [...latest.values()].filter(v => v === 'confirmed').length
       }
       case 'expected_calvings': {
-        const { count } = await supabase.from('reproduction_events').select('id', { count: 'exact', head: true })
+        // Counts cows still on the place. The calendar and the assistant both
+        // drop an animal that is sold, harvested or dead before showing a
+        // calving; this tile did not, so a cow sold while carrying would have
+        // gone on adding to the next-30-days figure from the sale barn.
+        //
+        // Joined and filtered here rather than counted in the database,
+        // because that is the shape the calendar already uses against this
+        // table and it is known to work. A thirty-day window is a handful of
+        // rows; there is nothing to save by being cleverer.
+        const { data } = await supabase.from('reproduction_events')
+          .select('id, animals(status)')
           .not('expected_calving_date', 'is', null)
           .gte('expected_calving_date', now)
           .lte('expected_calving_date', in30Days)
-        return count ?? 0
+
+        // PostgREST models each to-one animals join as an array.
+        const rows = (data ?? []) as unknown as Array<{ animals: { status: string | null } | null }>
+        return rows.filter(r => r.animals?.status === 'active').length
       }
       case 'calves_born': {
         // Was birth_date, which does not exist on animals. The column is dob.
