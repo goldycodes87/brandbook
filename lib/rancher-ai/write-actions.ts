@@ -990,7 +990,23 @@ async function applyPregCheck(
       event_type: 'preg_check',
       event_date: eventDate,
       preg_check_result: result,
-      expected_calving_date: result === 'confirmed' ? due : null,
+      // The due date is NOT copied onto the check. It lives on the breeding,
+      // and exactly one row per animal may carry it.
+      //
+      // This used to write it here as well when the result was confirmed, and
+      // every reader of the calving schedule asks the same question —
+      // "reproduction_events where expected_calving_date is not null" — with no
+      // filter on event type. So a confirmed cow held two dated rows and
+      // appeared twice: twice on the calendar, twice in the dashboard's
+      // 30-day count, twice in what the assistant reads out. All eight
+      // confirmed cows were doubled by the 29 November round.
+      //
+      // The worse half was quieter. When a cow is later found open, the branch
+      // below clears the date off the BRED row to drop her off the schedule —
+      // it knows nothing about a second copy on an old check. She would have
+      // gone on showing as due months after she was found empty, which is the
+      // precise failure the comment down there warns about.
+      expected_calving_date: null,
       notes,
     }).select('id').single()
 

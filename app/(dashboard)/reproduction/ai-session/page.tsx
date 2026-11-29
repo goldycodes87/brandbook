@@ -89,6 +89,15 @@ function AISessionInner() {
   const [animals,       setAnimals]       = useState<AnimalRow[]>([])
   const [animalsLoading,setAnimalsLoading]= useState(false)
   const [selected,      setSelected]      = useState<Set<string>>(new Set())
+  // Declared here with the rest, not down beside the list it controls.
+  //
+  // It used to sit further down, below `if (done && doneData) return (…)` —
+  // so on the render where a session finished, the component returned before
+  // reaching this line and called one hook fewer than the render before it.
+  // React counts hooks by order and position, so finishing an AI session threw
+  // "rendered fewer hooks than expected" and took the page down at the moment
+  // the work was done. A hook cannot live after a conditional return.
+  const [showNotEligible, setShowNotEligible] = useState(false)
 
   // Ranch settings
   const [aiTechFeePerCow,    setAiTechFeePerCow]    = useState(280)
@@ -419,7 +428,6 @@ function AISessionInner() {
   // Split into breedable vs not-breedable
   const breedableAnimals    = animals.filter(a => a.repro == null || a.repro.breedable)
   const notBreedableAnimals = animals.filter(a => a.repro != null && !a.repro.breedable)
-  const [showNotEligible, setShowNotEligible] = useState(false)
 
   // Group breedable animals by owner
   const ownerMap: Record<string, { label: string; animals: AnimalRow[] }> = {}

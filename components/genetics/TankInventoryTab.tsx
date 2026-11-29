@@ -562,7 +562,12 @@ export function TankInventoryTab() {
 
   useEffect(() => { load() }, [load])
 
-  async function useStraw(item: InventoryItem) {
+  // Named drawStraw, not useStraw. It draws one straw out of the tank — a
+  // domain verb — but anything called useSomething in a React file is read as
+  // a hook by both the linter and the next person, and the rules-of-hooks
+  // error it raised sat in the output beside a real one for long enough to
+  // hide it.
+  async function drawStraw(item: InventoryItem) {
     const newCount = (item.straw_count ?? 0) - 1
     setSaving(s => ({ ...s, [item.id]: true }))
     try {
@@ -734,7 +739,7 @@ export function TankInventoryTab() {
       <ConfirmDialog
         isOpen={!!confirmItem}
         onClose={() => setConfirmItem(null)}
-        onConfirm={() => confirmItem && useStraw(confirmItem)}
+        onConfirm={() => confirmItem && drawStraw(confirmItem)}
         title="Use 1 straw?"
         message={`Use 1 straw of ${confirmItem?.sire_library?.bull_name ?? confirmItem?.sire_name ?? 'this bull'}? You'll be taken to the AI session to record the breeding.`}
         confirmLabel="USE STRAW"
