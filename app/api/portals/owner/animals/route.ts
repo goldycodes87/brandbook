@@ -16,6 +16,17 @@ export async function GET() {
     // was never sent one. Four of Doug's six head have a picture on file.
     .select('id, tag_number, name, sex, breed, status, photos, dob, ear_tag_color')
     .eq('owner_id', session.id)
+    // What he owns now, not everything that was ever his.
+    //
+    // There was no status filter, so an owner's herd screen listed animals he
+    // had already sold. Andy is the live example: he sold out, and the one row
+    // still carrying his name is steer #77 marked sold — so his portal opened
+    // on "My Cattle: 1 head" for cattle he no longer has and has been paid for.
+    //
+    // The sale itself is not hidden by this; it is in his statement and his
+    // sale history, which is where a sold animal belongs. This screen answers
+    // "what is standing in the pasture with my brand on it".
+    .eq('status', 'active')
     .order('tag_number', { ascending: true, nullsFirst: false })
     .limit(200)
 

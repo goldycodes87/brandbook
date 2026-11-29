@@ -33,11 +33,18 @@ export function AnimalFilters() {
         onChange={e => update('status', e.target.value)}
         style={{ minWidth: 130 }}
       >
-        <option value="">All statuses</option>
-        <option value="active">Active</option>
+        {/* The default is the herd, not everything. "Archived" is every status
+            that is not active — sold, harvested, died, moved on — which is
+            what somebody means by the ones that have gone. Harvested was
+            missing from this list entirely, so an animal in the freezer could
+            not be filtered for at all. */}
+        <option value="">In the herd</option>
+        <option value="archived">Archived — sold, harvested, died, moved</option>
         <option value="sold">Sold</option>
+        <option value="harvested">Harvested</option>
         <option value="deceased">Deceased</option>
         <option value="transferred">Transferred</option>
+        <option value="active">Active</option>
       </Select>
       <Select
         value={searchParams.get('sex') ?? ''}

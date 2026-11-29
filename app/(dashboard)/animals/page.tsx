@@ -44,8 +44,26 @@ async function AnimalList({ searchParams }: { searchParams: Awaited<PageProps['s
         .order(sortCol, { ascending, nullsFirst: false })
       if (!isJsSort) q = q.range(offset, offset + limit - 1)
       if (searchParams.search) q = q.or(`tag_number.ilike.%${searchParams.search}%,name.ilike.%${searchParams.search}%`)
+
+      // The herd registry shows the herd.
+      //
+      // There used to be no status filter at all unless one was picked, so the
+      // default list was every animal that had ever been on the place —
+      // #77 sold months ago and Limpy in the freezer sat among the cattle
+      // still standing in the pasture. An animal that is gone is history, and
+      // history belongs behind a deliberate choice, not in the working list.
+      //
+      // 'archived' is not a database status; it is every status that is not
+      // active, which is what somebody means by "the ones that have gone".
+      // A specific status still filters to exactly that status, and a search
+      // by tag or name looks through everything — if you are typing #77 you
+      // know he is sold and you want him.
+      const wantsArchive = searchParams.status === 'archived'
       const status = asAnimalStatus(searchParams.status)
-  if (status) q = q.eq('status', status)
+
+      if (status)            q = q.eq('status', status)
+      else if (wantsArchive) q = q.neq('status', 'active')
+      else if (!searchParams.search) q = q.eq('status', 'active')
       const sex = asAnimalSex(searchParams.sex)
   if (sex) q = q.eq('sex', sex)
       // The cull list is only ever animals still in the herd — once she is
@@ -139,9 +157,11 @@ async function AnimalList({ searchParams }: { searchParams: Awaited<PageProps['s
         title="No animals found"
         body={searchParams.cull === 'true'
           ? 'Nothing on the cull list.'
-          : searchParams.search || searchParams.status || searchParams.sex
-            ? 'Try clearing your filters.'
-            : 'Add your first animal to get started.'}
+          : searchParams.status === 'archived'
+            ? 'Nothing archived — every animal on record is still in the herd.'
+            : searchParams.search || searchParams.status || searchParams.sex
+              ? 'Try clearing your filters.'
+              : 'Add your first animal to get started.'}
         action={
           !searchParams.search && !searchParams.status && !searchParams.sex
             ? <ButtonLink href="/animals/new" intent="primary">+ ADD ANIMAL</ButtonLink>
@@ -172,14 +192,21 @@ async function AnimalStats() {
 
   const total    = data?.length ?? 0
   const active   = data?.filter(a => a.status === 'active').length ?? 0
-  const heifers  = data?.filter(a => a.sex === 'heifer').length ?? 0
+  const heifers  = data?.filter(a => a.sex === 'heifer' && a.status === 'active').length ?? 0
+
+  // "Other" used to be total - active - heifers, which subtracted the heifers
+  // twice: a heifer standing in the pasture is an active animal as well as a
+  // heifer, so she came off both counts and the tile read lower than the truth
+  // — zero, as it happens, which looked like a real answer. What is actually
+  // worth a tile beside the herd is how many have gone.
+  const archived = total - active
 
   return (
     <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-6">
-      <StatCard label="Total Animals" value={total} />
-      <StatCard label="Active" value={active} />
+      <StatCard label="In the herd" value={active} />
       <StatCard label="Heifers" value={heifers} />
-      <StatCard label="Other" value={total - active - heifers} />
+      <StatCard label="Archived" value={archived} />
+      <StatCard label="Total on record" value={total} />
     </div>
   )
 }

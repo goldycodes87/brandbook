@@ -100,20 +100,26 @@ const db = (ctx: ActionContext) => createAdminClient(ctx.actorName)
  * rather than picking one — writing to the wrong animal is the failure that
  * actually costs something, and it is silent.
  */
-async function resolveAnimal(tag: string): Promise<
-  | { animal: { id: string; tag_number: string; name: string | null; sex: string | null; status: string | null } }
+async function resolveAnimal(tag: string, earTagColor?: string | null): Promise<
+  | { animal: { id: string; tag_number: string; name: string | null; sex: string | null; status: string | null; ear_tag_color: string | null } }
   | { error: string }
 > {
   const supabase = createAdminClient()
 
-  // A tag colour may be said along with the number — "45 yellow" — because two
-  // animals can carry the same number in different colours and the ranch has
-  // such a pair right now. Without this the only honest answer was "45 matches
-  // more than one animal: #45, #45", which names no way to choose between them.
+  // Tag colour is part of the identity here, not decoration. Two animals can
+  // carry the same number in different colours — this ranch runs a Yellow cow
+  // and a Green calf both tagged 45 — so a number on its own does not name an
+  // animal, and treating it as if it did is what stopped a pregnancy check
+  // going on the Yellow 45 at all.
+  //
+  // The colour arrives either as its own argument, which is what the tools
+  // pass, or said along with the number ("45 yellow"), which is how somebody
+  // talking actually says it. Both work.
   const COLORS = ['yellow', 'green', 'white', 'red', 'blue', 'orange', 'pink', 'purple', 'black']
   const spoken = tag.replace(/^#/, '').trim()
-  const colorHit = COLORS.find(c => new RegExp(`(^|\\s)${c}$`, 'i').test(spoken))
-  const needle = (colorHit ? spoken.slice(0, spoken.length - colorHit.length) : spoken).trim()
+  const trailing = COLORS.find(c => new RegExp(`(^|\\s)${c}$`, 'i').test(spoken))
+  const colorHit = (earTagColor ?? '').trim() || trailing || ''
+  const needle = (trailing ? spoken.slice(0, spoken.length - trailing.length) : spoken).trim()
   if (!needle) return { error: 'Which animal?' }
 
   const { data } = await supabase
@@ -149,8 +155,19 @@ async function resolveAnimal(tag: string): Promise<
   return { error: `"${tag}" matches more than one animal: ${list}. Which one? Say the tag colour.` }
 }
 
-const label = (a: { tag_number: string; name: string | null }) =>
-  `#${a.tag_number}${a.name ? ` (${a.name})` : ''}`
+/**
+ * How an animal is named back to the rancher before he confirms.
+ *
+ * The colour is in here because the number alone is not always unique — a
+ * Yellow cow and a Green calf both wear 45 — and a confirmation card that says
+ * "#45" is asking him to approve a change to an animal it has not identified.
+ * "#45 Yellow" is how he would say it anyway.
+ */
+const label = (a: { tag_number: string; name: string | null; ear_tag_color?: string | null }) =>
+  `#${a.tag_number}${a.ear_tag_color ? ` ${a.ear_tag_color}` : ''}${a.name ? ` (${a.name})` : ''}`
+
+/** Offered on every action that targets one animal, to tell duplicates apart. */
+const COLOR = S('Ear tag colour — e.g. "Yellow", "Green". Give it when two animals share a tag number.')
 
 /** Re-read the drug from the library at write time — see create_treatment. */
 async function drugWithdrawal(brand: string) {
@@ -201,11 +218,19 @@ const updateAnimal: WriteAction = {
     'Change fields on an animal record — name, tag, breed, date of birth, sex, status, notes. ' +
     "Use for 'change 41's name to Lola', 'set #26 breed to Angus', '#7 is a steer now'. " +
     'Only pass the fields being changed.',
-  input: { tag: TAG, ...ANIMAL_EDITABLE },
+  // `which_color` rather than `ear_tag_color`, because this is the one action
+  // where ear_tag_color already means something else: the colour to CHANGE the
+  // tag to. Two fields with one name would have made "set 45 Yellow to Green"
+  // ambiguous in exactly the case colour exists to disambiguate.
+  input: {
+    tag: TAG,
+    which_color: S('Ear tag colour of the animal to change, when two share a tag number. Not a new value — use ear_tag_color for that.'),
+    ...ANIMAL_EDITABLE,
+  },
   required: ['tag'],
 
   async prepare(input, _ctx) {
-    const found = await resolveAnimal(str(input.tag) ?? '')
+    const found = await resolveAnimal(str(input.tag) ?? '', str(input.which_color))
     if ('error' in found) return { error: found.error }
     const a = found.animal
 
@@ -385,12 +410,13 @@ const deleteAnimal: WriteAction = {
     'Refuses to delete anything that already has weights, health, breeding or sale records against it.',
   input: {
     tag:    TAG,
+    ear_tag_color: COLOR,
     reason: S('Why this record should not exist. Required — it goes in the log.'),
   },
   required: ['tag', 'reason'],
 
   async prepare(input) {
-    const found = await resolveAnimal(str(input.tag) ?? '')
+    const found = await resolveAnimal(str(input.tag) ?? '', str(input.ear_tag_color))
     if ('error' in found) return { error: found.error }
 
     const reason = str(input.reason)
@@ -472,6 +498,7 @@ const recordWeight: WriteAction = {
     "Record a weight on an animal. Use for '#41 weighed 1666 today', 'put 540 on the calf on 26 tag'.",
   input: {
     tag:         TAG,
+    ear_tag_color: COLOR,
     weight_lbs:  N('Weight in pounds.'),
     weighed_at:  D('Date weighed. Defaults to today.'),
     notes:       S('Notes. Optional.'),
@@ -479,7 +506,7 @@ const recordWeight: WriteAction = {
   required: ['tag', 'weight_lbs'],
 
   async prepare(input, ctx) {
-    const found = await resolveAnimal(str(input.tag) ?? '')
+    const found = await resolveAnimal(str(input.tag) ?? '', str(input.ear_tag_color))
     if ('error' in found) return { error: found.error }
 
     const lbs = num(input.weight_lbs)
@@ -524,6 +551,7 @@ const sellAnimal: WriteAction = {
     'Refuses while the animal is inside a drug withdrawal period.',
   input: {
     tag:        TAG,
+    ear_tag_color: COLOR,
     sale_date:  D('Date of sale. Defaults to today.'),
     sale_price: N('Sale price in dollars. Optional.'),
     buyer:      S('Who bought it. Optional.'),
@@ -532,7 +560,7 @@ const sellAnimal: WriteAction = {
   required: ['tag'],
 
   async prepare(input, ctx) {
-    const found = await resolveAnimal(str(input.tag) ?? '')
+    const found = await resolveAnimal(str(input.tag) ?? '', str(input.ear_tag_color))
     if ('error' in found) return { error: found.error }
     const a = found.animal
 
@@ -605,11 +633,11 @@ const cullAnimal: WriteAction = {
   description:
     "Flag an animal for culling, with a reason. Does not remove it from the herd. " +
     "Use for 'put 46 on the cull list, open again', 'flag #12 for bad feet'.",
-  input: { tag: TAG, reason: S('Why she is going.'), clear: { type: 'boolean', description: 'Pass true to take her back off the cull list.' } },
+  input: { tag: TAG, ear_tag_color: COLOR, reason: S('Why she is going.'), clear: { type: 'boolean', description: 'Pass true to take her back off the cull list.' } },
   required: ['tag'],
 
   async prepare(input, _ctx) {
-    const found = await resolveAnimal(str(input.tag) ?? '')
+    const found = await resolveAnimal(str(input.tag) ?? '', str(input.ear_tag_color))
     if ('error' in found) return { error: found.error }
     const a = found.animal
 
@@ -653,6 +681,7 @@ const createTreatment: WriteAction = {
     "not from what anyone says. Use for 'gave 41 12cc of Draxxin today'.",
   input: {
     tag:        TAG,
+    ear_tag_color: COLOR,
     drug_name:  S('Product given, as it appears in the drug library.'),
     event_date: D('Date given. Defaults to today.'),
     dose_amount: N('Dose amount. Optional.'),
@@ -663,7 +692,7 @@ const createTreatment: WriteAction = {
   required: ['tag', 'drug_name'],
 
   async prepare(input, ctx) {
-    const found = await resolveAnimal(str(input.tag) ?? '')
+    const found = await resolveAnimal(str(input.tag) ?? '', str(input.ear_tag_color))
     if ('error' in found) return { error: found.error }
 
     const brand = str(input.drug_name)
@@ -738,6 +767,7 @@ const createHealthEvent: WriteAction = {
     "or a body condition score. Use for 'vet looked at 26 today', 'scored 41 a 5'.",
   input: {
     tag:        TAG,
+    ear_tag_color: COLOR,
     event_type: EN(['vaccine', 'vet_visit', 'illness', 'bcs_log'], 'What kind of event.'),
     event_date: D('Date. Defaults to today.'),
     bcs_score:  N('Body condition score 1-9. Only for bcs_log.'),
@@ -746,7 +776,7 @@ const createHealthEvent: WriteAction = {
   required: ['tag', 'event_type'],
 
   async prepare(input, ctx) {
-    const found = await resolveAnimal(str(input.tag) ?? '')
+    const found = await resolveAnimal(str(input.tag) ?? '', str(input.ear_tag_color))
     if ('error' in found) return { error: found.error }
 
     const kind = str(input.event_type)
@@ -807,6 +837,7 @@ const recordBreeding: WriteAction = {
     "and a preg-check reminder. Use for 'bred 41 to Hot Lava on the 14th'.",
   input: {
     tag:          TAG,
+    ear_tag_color: COLOR,
     event_date:   D('Date bred. Defaults to today.'),
     breed_method: EN(['ai', 'natural'], 'AI or natural service.'),
     sire_name:    S('Bull or semen sire, by name. Optional.'),
@@ -815,7 +846,7 @@ const recordBreeding: WriteAction = {
   required: ['tag'],
 
   async prepare(input, ctx) {
-    const found = await resolveAnimal(str(input.tag) ?? '')
+    const found = await resolveAnimal(str(input.tag) ?? '', str(input.ear_tag_color))
     if ('error' in found) return { error: found.error }
     const a = found.animal
 
@@ -885,6 +916,7 @@ const recordPregCheck: WriteAction = {
     'A confirmed result sets the calving reminder; an open one clears the outstanding preg-check reminder.',
   input: {
     tag:        TAG,
+    ear_tag_color: COLOR,
     result:     EN(['confirmed', 'open', 'recheck'], 'Result of the check.'),
     event_date: D('Date checked. Defaults to today.'),
     notes:      S('Notes. Optional.'),
@@ -892,7 +924,7 @@ const recordPregCheck: WriteAction = {
   required: ['tag', 'result'],
 
   async prepare(input, ctx) {
-    const found = await resolveAnimal(str(input.tag) ?? '')
+    const found = await resolveAnimal(str(input.tag) ?? '', str(input.ear_tag_color))
     if ('error' in found) return { error: found.error }
 
     const result = str(input.result)
@@ -1052,6 +1084,7 @@ const recordPregChecks: WriteAction = {
         type: 'object',
         properties: {
           tag:    TAG,
+          ear_tag_color: COLOR,
           result: EN(['confirmed', 'open', 'recheck'], 'Result for this animal.'),
         },
         required: ['tag', 'result'],
@@ -1082,7 +1115,7 @@ const recordPregChecks: WriteAction = {
         return { error: `Confirmed, open or recheck for #${tag}?` }
       }
 
-      const found = await resolveAnimal(tag)
+      const found = await resolveAnimal(tag, str(row.ear_tag_color))
       if ('error' in found) return { error: found.error }
 
       // The same animal twice with two answers is a misheard list, not an
@@ -1154,6 +1187,7 @@ const recordCalving: WriteAction = {
     "Use for '41 calved this morning, bull calf, tag 63'.",
   input: {
     tag:          TAG,
+    ear_tag_color: COLOR,
     event_date:   D('Date calved. Defaults to today.'),
     calf_tag:     S('Ear tag for the new calf. Optional — leave it out to record the calving only.'),
     calf_sex:     EN(['bull', 'heifer'], 'Calf sex. Needed if a calf tag is given.'),
@@ -1164,7 +1198,7 @@ const recordCalving: WriteAction = {
   required: ['tag'],
 
   async prepare(input, ctx) {
-    const found = await resolveAnimal(str(input.tag) ?? '')
+    const found = await resolveAnimal(str(input.tag) ?? '', str(input.ear_tag_color))
     if ('error' in found) return { error: found.error }
 
     const when = input.event_date == null ? ctx.today : input.event_date
@@ -1256,6 +1290,7 @@ const recordWeaning: WriteAction = {
   description: "Record a calf weaned, with its weaning weight. Use for 'weaned 63 at 540 today'.",
   input: {
     tag: TAG,
+    ear_tag_color: COLOR,
     event_date: D('Date weaned. Defaults to today.'),
     weaning_weight_lbs: N('Weaning weight in pounds. Optional.'),
     notes: S('Notes. Optional.'),
@@ -1263,7 +1298,7 @@ const recordWeaning: WriteAction = {
   required: ['tag'],
 
   async prepare(input, ctx) {
-    const found = await resolveAnimal(str(input.tag) ?? '')
+    const found = await resolveAnimal(str(input.tag) ?? '', str(input.ear_tag_color))
     if ('error' in found) return { error: found.error }
 
     const when = input.event_date == null ? ctx.today : input.event_date
@@ -1331,7 +1366,7 @@ const createReminder: WriteAction = {
     let animalId: string | null = null
     let animalLabel: string | null = null
     if (str(input.tag)) {
-      const found = await resolveAnimal(str(input.tag) ?? '')
+      const found = await resolveAnimal(str(input.tag) ?? '', str(input.ear_tag_color))
       if ('error' in found) return { error: found.error }
       animalId = found.animal.id
       animalLabel = label(found.animal)
@@ -1437,7 +1472,7 @@ const createExpense: WriteAction = {
     let animalId: string | null = null
     let animalLabel: string | null = null
     if (str(input.tag)) {
-      const found = await resolveAnimal(str(input.tag) ?? '')
+      const found = await resolveAnimal(str(input.tag) ?? '', str(input.ear_tag_color))
       if ('error' in found) return { error: found.error }
       animalId = found.animal.id
       animalLabel = label(found.animal)
