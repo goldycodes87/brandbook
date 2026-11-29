@@ -1002,6 +1002,21 @@ async function applyPregCheck(
       .eq('animal_id', animalId).eq('reminder_type', 'preg_check').eq('is_dismissed', false)
 
     if (result === 'confirmed' && due) {
+      // Her previous calving reminder goes first.
+      //
+      // This used to insert without clearing, so confirming a cow who was
+      // already confirmed left her holding two reminders for one calf. The
+      // round on 29 November did it to all seven confirmed cows: the app's own
+      // preg-check flow had raised "Calving due — Yellow 41" back in August,
+      // and this added "Calving watch" on the same date beside it. Two rows,
+      // one calf, and a calving list that reads double.
+      //
+      // Dismissed rather than deleted: she WAS due then, and the old row is
+      // how that is known. What is replaced is the live reminder.
+      await supabase.from('reminders')
+        .update({ is_dismissed: true, dismissed_at: new Date().toISOString() })
+        .eq('animal_id', animalId).eq('reminder_type', 'calving').eq('is_dismissed', false)
+
       // Raised ahead of the due date, not on it — the point of the reminder is
       // to start watching her, and a heads-up that arrives the morning she
       // calves is not a heads-up. The same lead the app's own preg-check flow
