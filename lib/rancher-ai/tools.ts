@@ -4,6 +4,10 @@ import { buildAllocationReport } from '@/lib/expense-allocation-report'
 import { asAnimalSex, asAnimalStatus } from '@/lib/db-enums'
 import { WRITE_ACTIONS, toolSpecFor } from '@/lib/rancher-ai/write-actions'
 import { GESTATION_DAYS, CALVING_LEAD_DAYS } from '@/lib/preg-check-followup'
+import {
+  adjustEpd, AB_TRAITS, TRAIT_LABEL, TRAIT_COLUMN,
+  TABLE_EDITION, TABLE_SOURCE, TABLE_URL, type AbTrait,
+} from '@/lib/across-breed-epd'
 
 /**
  * What RancherAI can actually do.
@@ -557,6 +561,163 @@ const animalDetail: RancherTool = {
 }
 
 /**
+ * Bulls of different breeds, on one scale.
+ *
+ * Until now the honest answer to "is my Beefmaster bull better than this
+ * Angus" was that the numbers are not comparable — each association computes
+ * EPDs against its own base population. That is true of the raw EPDs and it is
+ * why USMARC publishes adjustment factors: add the breed's factor and every
+ * bull sits on a common (Angus) base, which is exactly the comparison a
+ * commercial crossbreeding decision needs.
+ *
+ * Bulls can come from the ranch's own library by name, or be given inline for
+ * a bull being considered at a sale. A breed with no published factor is
+ * refused rather than guessed at — the library's one "Crossbred" entry has no
+ * factor and never will.
+ */
+const compareAcrossBreed: RancherTool = {
+  spec: {
+    name: 'compare_across_breed',
+    description:
+      'Put bulls of DIFFERENT breeds on one scale so their EPDs can be compared, using the USMARC ' +
+      `across-breed adjustment factors (${TABLE_EDITION} table). Use this whenever a comparison crosses ` +
+      'a breed line — "is this Charolais bull better than my Angus for weaning weight". ' +
+      'Bulls already in the sire library can be named; a bull being considered elsewhere can be given ' +
+      'inline with his breed and EPD. Within ONE breed do not use this: the published EPDs already ' +
+      'compare directly and the adjustment would cancel out.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        trait: {
+          type: 'string',
+          enum: [...AB_TRAITS],
+          description: 'Which trait to compare on. One trait per call.',
+        },
+        library_bulls: {
+          type: 'array',
+          items: { type: 'string' },
+          description: "Bull names, registration numbers or NAAB codes already in the ranch's sire library.",
+        },
+        bulls: {
+          type: 'array',
+          description: 'Bulls given directly — for one not in the library.',
+          items: {
+            type: 'object',
+            properties: {
+              name:  { type: 'string', description: 'What to call him in the answer.' },
+              breed: { type: 'string', description: 'His breed.' },
+              epd:   { type: 'number', description: 'His published EPD for this trait, from his own breed evaluation.' },
+            },
+            required: ['name', 'breed', 'epd'],
+          },
+        },
+      },
+      required: ['trait'],
+    },
+  },
+  async run(input) {
+    const trait = str(input.trait) as AbTrait
+    if (!AB_TRAITS.includes(trait)) {
+      return { error: `USMARC publishes factors for: ${AB_TRAITS.join(', ')}. Nothing else can be put on a common scale.` }
+    }
+
+    type Candidate = { name: string; breed: string | null; epd: number | null; from: string; acc?: number | null; epd_updated?: string | null }
+    const candidates: Candidate[] = []
+
+    // From the library.
+    const wanted = Array.isArray(input.library_bulls) ? input.library_bulls.map(b => str(b)).filter(Boolean) : []
+    if (wanted.length > 0) {
+      const supabase = createAdminClient()
+      const column = TRAIT_COLUMN[trait]
+      const accColumn = ({ birth_weight: 'acc_bw', weaning_weight: 'acc_ww', yearling_weight: 'acc_yw' } as Record<string, string>)[trait]
+
+      for (const term of wanted) {
+        const { data } = await supabase
+          .from('sire_library')
+          .select('*')
+          .or(`bull_name.ilike.%${term}%,registration_number.ilike.%${term}%,naab_code.ilike.%${term}%`)
+          .limit(4)
+
+        const rows = (data ?? []) as Array<Record<string, unknown>>
+        if (rows.length === 0) { candidates.push({ name: term, breed: null, epd: null, from: 'not in the library' }); continue }
+        if (rows.length > 1) {
+          return {
+            note: `"${term}" matches more than one bull. Which one?`,
+            candidates: rows.map(r => `${r.bull_name}${r.naab_code ? ` (${r.naab_code})` : ''}${r.breed ? ` — ${r.breed}` : ''}`),
+          }
+        }
+        const r = rows[0]
+        candidates.push({
+          name: String(r.bull_name ?? term),
+          breed: (r.breed as string) ?? null,
+          epd: r[column] == null ? null : Number(r[column]),
+          from: 'sire library',
+          acc: accColumn && r[accColumn] != null ? Number(r[accColumn]) : null,
+          epd_updated: (r.epd_updated_at as string) ?? null,
+        })
+      }
+    }
+
+    // Given inline.
+    for (const raw of (Array.isArray(input.bulls) ? input.bulls : [])) {
+      const b = (raw ?? {}) as Record<string, unknown>
+      candidates.push({
+        name:  str(b.name) || 'that bull',
+        breed: str(b.breed),
+        epd:   num(b.epd),
+        from:  'given by the rancher',
+      })
+    }
+
+    if (candidates.length === 0) return { error: 'Which bulls? Name them from the library, or give breed and EPD.' }
+
+    const compared: Array<Record<string, unknown>> = []
+    const skipped:  Array<Record<string, unknown>> = []
+
+    for (const c of candidates) {
+      if (c.epd == null) {
+        skipped.push({ bull: c.name, breed: c.breed, why: c.from === 'not in the library'
+          ? 'not found in the sire library'
+          : `no ${TRAIT_LABEL[trait].toLowerCase()} EPD on file` })
+        continue
+      }
+      const out = adjustEpd(c.breed, trait, c.epd)
+      if (!out.ok) { skipped.push({ bull: c.name, breed: c.breed, why: out.reason }); continue }
+      compared.push({
+        bull: c.name,
+        breed: out.breed,
+        published_epd: out.epd,
+        adjustment: out.factor,
+        across_breed_epd: out.ab_epd,
+        accuracy: c.acc ?? undefined,
+        epd_last_updated: c.epd_updated ?? undefined,
+        source: c.from,
+        note: out.note,
+      })
+    }
+
+    compared.sort((a, b) => (b.across_breed_epd as number) - (a.across_breed_epd as number))
+
+    const breeds = new Set(compared.map(c => c.breed))
+
+    return {
+      trait: TRAIT_LABEL[trait],
+      basis: 'Angus base — the scale USMARC adjusts onto. It is a common ruler, not a statement that Angus is the standard.',
+      table: `${TABLE_SOURCE}. ${TABLE_URL}`,
+      compared,
+      skipped: skipped.length ? skipped : undefined,
+      // The spread between adjusted figures is the answer somebody actually wants.
+      spread: compared.length > 1
+        ? `${Math.round(((compared[0].across_breed_epd as number) - (compared[compared.length - 1].across_breed_epd as number)) * 1000) / 1000} between ${compared[0].bull} and ${compared[compared.length - 1].bull}`
+        : undefined,
+      caution: breeds.size <= 1
+        ? 'These bulls are all one breed. Their published EPDs already compared directly — the adjustment changed every one of them by the same amount and told you nothing new.'
+        : 'Valid only against EPDs from each breed\'s current evaluation. The difference predicts how their calves differ when both are mated to cows of a third, unrelated breed.',
+    }
+  },
+}
+
+/**
  * Dates, worked out rather than looked up.
  *
  * Every other tool here reads a record. This one answers the question that has
@@ -1007,6 +1168,7 @@ export const RANCHER_TOOLS: RancherTool[] = [
   animalDetail,
   herdStatus,
   breedingDates,
+  compareAcrossBreed,
   expenseSummary,
   listReminders,
   searchSires,

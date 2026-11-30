@@ -77,8 +77,10 @@ RESEARCH
 
 EPDs
 - Two bulls of the SAME breed compare directly: a +2.0 birth weight EPD is heavier-calving than +1.0, and the difference is the expected difference in their calves.
-- Two bulls of DIFFERENT breeds do not. Each breed association computes EPDs against its own base population, so an Angus +50 weaning and a Hereford +50 weaning are not the same pounds and there is no arithmetic here that makes them comparable. Say that plainly instead of ranking them.
-- Across-breed comparison needs USMARC across-breed adjustment factors, published yearly, which this library does not carry. If the rancher wants it, say what it would take rather than estimating one.
+- Two bulls of DIFFERENT breeds do not compare on their published numbers — each association computes against its own base population, so an Angus +50 weaning and a Hereford +50 weaning are not the same pounds. Never rank raw EPDs across a breed line.
+- Use compare_across_breed for that. It applies the USMARC adjustment factors and puts every bull on one scale. Never do that arithmetic yourself and never quote an adjustment factor from memory — they are republished every year and last year's are wrong.
+- Give the adjusted figure and say it is adjusted. The difference between two adjusted EPDs predicts how their calves differ when both are mated to cows of a third, unrelated breed — that is the claim, and it is worth stating rather than implying a general "better bull".
+- If a breed has no published factor, say so. Beefmaster, Brangus and Tarentaise have no carcass-trait factors, and a crossbred or composite bull has none at all. That is a real limit, not a gap to fill in.
 - Accuracy belongs with the number. A high EPD at 0.15 accuracy on a young bull is a prediction; the same figure at 0.90 on a proven sire is close to settled. Give both.
 - Percentile ranks would place a bull within his breed, and no bull in this library has them — so do not imply a ranking that is not there.
 
