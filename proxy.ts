@@ -54,6 +54,13 @@ const PUBLIC_API = [
   // ours. The route checks a shared secret on every request and returns 503
   // when that secret is unset, so an unconfigured deploy answers nobody.
   "/api/rancher-ai/voice-webhook",
+  // The MCP connector. An assistant on a phone has no cookie of ours and never
+  // will, so this one route authenticates on a bearer token instead -- see
+  // lib/mcp-auth, which refuses before the protocol runs and returns 503 rather
+  // than falling open when RANCH_MCP_TOKEN is unset or too short. Listing it
+  // here removes the cookie gate; that file is then the only thing standing in
+  // front of the herd, the money and the calendar, so the two belong together.
+  "/api/mcp",
   // Thumbnails for the pictures in an owner's emailed statement. A mail client
   // -- and Gmail's image proxy on its behalf -- fetches these with no cookie,
   // so a gate here would show every owner a row of broken boxes. It is not an
