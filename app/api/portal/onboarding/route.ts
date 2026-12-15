@@ -97,7 +97,9 @@ export async function POST(req: NextRequest) {
   if (has('notify')) {
     const { error } = await supabase
       .from('portal_memberships')
-      .update({ notify: (body.notify ?? {}) as Json })
+      // NonNullable: the column is NOT NULL with a default, and `?? {}` has
+      // already removed the null the wider Json type still allows.
+      .update({ notify: (body.notify ?? {}) as NonNullable<Json> })
       .eq('id', s.membershipId)
     if (error) return NextResponse.json({ error: error.message }, { status: 500 })
   }

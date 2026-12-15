@@ -761,7 +761,11 @@ const createTreatment: WriteAction = {
       dose_amount: num(payload.dose_amount),
       dose_unit: str(payload.dose_unit),
       withdrawal_days: days,
-      withdrawal_clear_date: clearDate,
+      // withdrawal_clear_date is NOT sent: the column is generated ALWAYS as
+      // (event_date + withdrawal_days), and Postgres refuses an insert that
+      // supplies one. The value is the same either way -- clearDate above is
+      // the same arithmetic -- so it is still what gets read back and still
+      // what the confirmation quotes.
       administered_by: str(payload.administered_by) ?? ctx.actorName,
       notes: str(payload.notes),
     }).select('id').single()
@@ -1698,6 +1702,459 @@ const draftQuarterlyInvoice: WriteAction = {
   },
 }
 
+// ─── Grazing ──────────────────────────────────────────────────────────────────
+
+/**
+ * Which cattle were on which lease, and whose they were.
+ *
+ * Told after the fact, usually: "Doug's nine were on Samelson from May to the
+ * end of September". Nothing could record that before — grazing_assignments
+ * was only ever written as a side effect of a sale — so the one thing the
+ * quarterly bill is built from had no way in except the screen.
+ *
+ * owner_id is carried on the assignment rather than read off the animal at
+ * billing time, because an animal can change hands while it is standing on
+ * somebody's grass. Whose it was THEN is what the invoice needs.
+ */
+const recordGrazing: WriteAction = {
+  name: 'record_grazing',
+  tier: 'operations',
+  description:
+    'Record that cattle were on a lease for a period — the thing the quarterly bill is built from. ' +
+    "Use for 'Doug's nine were on Samelson from May 1 to September 30', 'put 41 and 45 on Burgess from today'. " +
+    'Leave end_date out while they are still there. Several animals go in one go.',
+  input: {
+    tags: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Ear tag numbers. Add the colour to a tag that is shared, e.g. "45 yellow".',
+    },
+    lease:      S('The lease or property name, as the rancher says it.'),
+    start_date: D('First day on that grass.'),
+    end_date:   D('Last day on it. Leave out if they are still there.'),
+    owner:      S("Whose cattle they were, if not the animal's current owner. Name as the rancher says it."),
+    notes:      S('Anything worth keeping with the record.'),
+  },
+  required: ['tags', 'lease', 'start_date'],
+
+  async prepare(input, _ctx) {
+    const tags = Array.isArray(input.tags) ? input.tags.map(t => str(t)).filter(Boolean) as string[] : []
+    if (tags.length === 0) return { error: 'Which cattle?' }
+    if (tags.length > 300) return { error: 'That is more head than the place runs. Break it up.' }
+
+    const start = str(input.start_date)
+    if (!isDate(start)) return { error: `"${input.start_date}" is not a date I can use. YYYY-MM-DD.` }
+    const end = input.end_date == null ? null : str(input.end_date)
+    if (end !== null && !isDate(end)) return { error: `"${input.end_date}" is not a date I can use. YYYY-MM-DD.` }
+    if (end !== null && end < start!) return { error: 'They cannot have come off before they went on.' }
+
+    const supabase = createAdminClient()
+
+    const leaseTerm = str(input.lease)!
+    const { data: leaseRows } = await supabase
+      .from('leases').select('id, property_name, status').limit(50)
+    const leases = (leaseRows ?? []) as Array<{ id: string; property_name: string | null; status: string | null }>
+    const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '')
+    const needle = norm(leaseTerm)
+    const hits = leases.filter(l => norm(l.property_name ?? '').includes(needle))
+    if (hits.length === 0) {
+      return { error: `No lease matching "${leaseTerm}". There is: ${leases.map(l => l.property_name).filter(Boolean).join(', ')}.` }
+    }
+    if (hits.length > 1) {
+      return { error: `"${leaseTerm}" matches more than one: ${hits.map(l => l.property_name).join(', ')}. Which?` }
+    }
+    const lease = hits[0]
+
+    // Whose they were. An explicit owner wins; otherwise each animal's own.
+    let ownerId: string | null = null
+    let ownerName = ''
+    if (str(input.owner)) {
+      const { data: ownerRows } = await supabase
+        .from('grazing_owners').select('id, name, company_name, owner_name')
+      const owners = (ownerRows ?? []) as Array<{ id: string; name: string | null; company_name: string | null; owner_name: string | null }>
+      const term = norm(str(input.owner)!)
+      const found = owners.filter(o =>
+        [o.company_name, o.owner_name, o.name].filter(Boolean).some(f => norm(String(f)).includes(term)))
+      if (found.length === 0) return { error: `No owner matching "${str(input.owner)}".` }
+      if (found.length > 1) {
+        return { error: `"${str(input.owner)}" matches more than one: ${found.map(o => o.company_name || o.owner_name || o.name).join(', ')}. Which?` }
+      }
+      ownerId = found[0].id
+      ownerName = found[0].company_name || found[0].owner_name || found[0].name || ''
+    }
+
+    // Every animal resolved before anything is written, so one bad tag refuses
+    // the lot rather than putting half a bunch on the grass.
+    const animals: Array<{ id: string; label: string; owner_id: string | null }> = []
+    const seen = new Set<string>()
+    for (const tag of tags) {
+      const found = await resolveAnimal(tag)
+      if ('error' in found) return { error: found.error }
+      if (seen.has(found.animal.id)) return { error: `${label(found.animal)} is in that list twice.` }
+      seen.add(found.animal.id)
+
+      const { data: row } = await supabase
+        .from('animals').select('owner_id').eq('id', found.animal.id).maybeSingle()
+      animals.push({
+        id: found.animal.id,
+        label: label(found.animal),
+        owner_id: ownerId ?? ((row as { owner_id: string | null } | null)?.owner_id ?? null),
+      })
+    }
+
+    const period = end ? `${start} to ${end}` : `${start}, still on`
+    return {
+      summary: `${animals.length} head on ${lease.property_name} — ${period}` +
+               `${ownerName ? `, as ${ownerName}'s` : ''}: ${animals.map(a => a.label).join(', ')}`,
+      payload: {
+        lease_id: lease.id, lease_name: lease.property_name,
+        start_date: start, end_date: end, notes: str(input.notes),
+        animals,
+      },
+    }
+  },
+
+  async execute(payload, ctx) {
+    const animals = Array.isArray(payload.animals)
+      ? payload.animals as Array<{ id: string; label: string; owner_id: string | null }>
+      : []
+    if (animals.length === 0) return { error: 'There are no cattle in that to record' }
+    if (!isUuid(payload.lease_id)) return { error: 'That lease reference is not valid' }
+    if (!isDate(payload.start_date)) return { error: 'A grazing record needs a real start date' }
+    const end = payload.end_date == null ? null : payload.end_date
+    if (end !== null && !isDate(end)) return { error: 'That end date is not valid' }
+
+    const supabase = db(ctx)
+
+    // An animal already on that lease over the same dates is a repeated
+    // instruction, not a second stay -- and a duplicate would be billed twice.
+    const { data: existingRows } = await supabase
+      .from('grazing_assignments')
+      .select('animal_id, start_date, end_date')
+      .eq('lease_id', payload.lease_id as string)
+      .in('animal_id', animals.map(a => a.id))
+
+    const existing = (existingRows ?? []) as Array<{ animal_id: string; start_date: string | null; end_date: string | null }>
+    const clash = new Set(
+      existing.filter(e => e.start_date === payload.start_date).map(e => e.animal_id))
+
+    const fresh = animals.filter(a => !clash.has(a.id))
+    if (fresh.length === 0) {
+      return { error: 'Every one of those is already recorded on that lease from that date. Nothing to add.' }
+    }
+
+    const { data, error } = await supabase.from('grazing_assignments').insert(
+      fresh.map(a => ({
+        animal_id: a.id,
+        lease_id: payload.lease_id as string,
+        owner_id: a.owner_id,
+        start_date: payload.start_date as string,
+        end_date: end as string | null,
+        notes: str(payload.notes),
+      })),
+    ).select('id')
+
+    if (error) return { error: error.message }
+
+    const rows = (data ?? []) as Array<{ id: string }>
+    const skipped = animals.length - fresh.length
+    return {
+      confirmation:
+        `${fresh.length} head on ${str(payload.lease_name) ?? 'that lease'} from ${payload.start_date}` +
+        `${end ? ` to ${end}` : ', still on'}.` +
+        `${skipped > 0 ? ` ${skipped} were already recorded and left alone.` : ''}`,
+      table: 'grazing_assignments',
+      rowId: rows.length === 1 ? rows[0].id : null,
+    }
+  },
+}
+
+// ─── The tank ─────────────────────────────────────────────────────────────────
+
+/**
+ * Straws bought, going into the tank.
+ *
+ * Usually read off an invoice that arrived by email, which is why the fields
+ * are the ones a semen invoice actually carries. Matching the bull to the sire
+ * library is attempted but not required -- a straw with no library entry is
+ * still a straw in the tank, and refusing to record it would lose the count.
+ */
+const addStraws: WriteAction = {
+  name: 'add_straws',
+  tier: 'operations',
+  description:
+    'Add straws to the tank, usually from a semen invoice. ' +
+    "Use for 'put 10 straws of Hot Lava in the Legacy tank at $32 each'. " +
+    'Adds to the count when that bull is already in that tank rather than making a second entry.',
+  input: {
+    sire_name:       S('The bull, as the invoice names him.'),
+    straw_count:     N('How many straws.'),
+    tank_name:       S('Which tank. Defaults to the only one in use when there is just one.'),
+    price_per_straw: N('Price each, if the invoice shows it.'),
+    reg_number:      S('Registration or NAAB code, if shown.'),
+    straw_size:      EN(['0.5cc', '0.25cc'], 'Straw size.'),
+    is_sexed:        { type: 'boolean', description: 'Sexed or sorted semen.' },
+    canister:        S('Canister, if known.'),
+    cane:            S('Cane, if known.'),
+    purchase_date:   D('Invoice date.'),
+    source:          S('Who it came from.'),
+    notes:           S('Anything else worth keeping.'),
+  },
+  required: ['sire_name', 'straw_count'],
+
+  async prepare(input, ctx) {
+    const sire = str(input.sire_name)
+    if (!sire) return { error: 'Which bull?' }
+
+    const count = num(input.straw_count)
+    if (count === null || !Number.isInteger(count) || count <= 0) {
+      return { error: 'How many straws? A whole number above zero.' }
+    }
+    if (count > 1000) return { error: `${count} straws in one go looks like a typo.` }
+
+    const price = num(input.price_per_straw)
+    if (price !== null && (price < 0 || price > 10000)) return { error: `$${price} a straw looks wrong.` }
+
+    const when = input.purchase_date == null ? ctx.today : (str(input.purchase_date) ?? '')
+    if (!isDate(when)) return { error: `"${input.purchase_date}" is not a date I can use.` }
+
+    const supabase = createAdminClient()
+
+    // Which tank. With one tank in use, not naming it is not ambiguous.
+    let tank = str(input.tank_name)
+    if (!tank) {
+      const { data: tankRows } = await supabase.from('semen_inventory').select('tank_name').limit(200)
+      const names = [...new Set(((tankRows ?? []) as Array<{ tank_name: string | null }>)
+        .map(r => r.tank_name).filter(Boolean) as string[])]
+      if (names.length === 1) tank = names[0]
+      else if (names.length === 0) return { error: 'Which tank? There is nothing in inventory to infer one from.' }
+      else return { error: `Which tank — ${names.join(', ')}?` }
+    }
+
+    // The bull in the library, if he is there. Not required.
+    const { data: sireRows } = await supabase
+      .from('sire_library').select('id, bull_name, naab_code, breed')
+      .or(`bull_name.ilike.%${sire}%,naab_code.ilike.%${sire}%`).limit(4)
+    const sires = (sireRows ?? []) as Array<{ id: string; bull_name: string; naab_code: string | null; breed: string | null }>
+    if (sires.length > 1) {
+      return { error: `"${sire}" matches more than one bull: ${sires.map(s => s.bull_name).join(', ')}. Which?` }
+    }
+    const librarySire = sires[0] ?? null
+
+    // An existing row for that bull in that tank is topped up, not duplicated:
+    // two rows for one bull is how a straw count stops being trustworthy.
+    const { data: existingRows } = await supabase
+      .from('semen_inventory')
+      .select('id, sire_name, straw_count, tank_name')
+      .ilike('tank_name', tank)
+      .ilike('sire_name', librarySire?.bull_name ?? sire)
+      .limit(2)
+    const existing = (existingRows ?? []) as Array<{ id: string; sire_name: string; straw_count: number | null; tank_name: string | null }>
+
+    const name = librarySire?.bull_name ?? sire
+    const cost = price === null ? null : price * count
+
+    return {
+      summary:
+        `${count} straw${count === 1 ? '' : 's'} of ${name} into ${tank}` +
+        `${price !== null ? ` at ${money(price)} each (${money(cost!)})` : ''}` +
+        `${existing.length === 1 ? ` — topping up ${existing[0].straw_count ?? 0} already there, to ${(existing[0].straw_count ?? 0) + count}` : ''}`,
+      payload: {
+        existing_id: existing.length === 1 ? existing[0].id : null,
+        existing_count: existing.length === 1 ? (existing[0].straw_count ?? 0) : null,
+        sire_name: name, sire_library_id: librarySire?.id ?? null,
+        reg_number: str(input.reg_number) ?? librarySire?.naab_code ?? null,
+        straw_count: count, tank_name: tank,
+        price_per_straw: price, purchase_date: when,
+        straw_size: str(input.straw_size), is_sexed: Boolean(input.is_sexed),
+        canister: str(input.canister), cane: str(input.cane),
+        source: str(input.source), notes: str(input.notes),
+      },
+    }
+  },
+
+  async execute(payload, ctx) {
+    const count = num(payload.straw_count)
+    if (count === null || !Number.isInteger(count) || count <= 0) return { error: 'That straw count is not valid' }
+    const tank = str(payload.tank_name)
+    if (!tank) return { error: 'That tank is not valid' }
+
+    const supabase = db(ctx)
+
+    if (isUuid(payload.existing_id)) {
+      // Re-read the count rather than trusting the one in the payload: a straw
+      // may have been drawn between proposing and confirming, and adding to a
+      // stale number would quietly lose it.
+      const { data: nowRow } = await supabase
+        .from('semen_inventory').select('straw_count').eq('id', payload.existing_id as string).maybeSingle()
+      const current = (nowRow as { straw_count: number | null } | null)?.straw_count ?? 0
+      const { error } = await supabase
+        .from('semen_inventory')
+        .update({ straw_count: current + count })
+        .eq('id', payload.existing_id as string)
+      if (error) return { error: error.message }
+      return {
+        confirmation: `${count} added — ${str(payload.sire_name)} in ${tank} now reads ${current + count}.`,
+        table: 'semen_inventory',
+        rowId: payload.existing_id as string,
+      }
+    }
+
+    const { data, error } = await supabase.from('semen_inventory').insert({
+      sire_name: str(payload.sire_name)!,
+      sire_library_id: isUuid(payload.sire_library_id) ? payload.sire_library_id as string : null,
+      reg_number: str(payload.reg_number),
+      straw_count: count,
+      tank_name: tank,
+      price_per_straw: num(payload.price_per_straw),
+      purchase_date: isDate(payload.purchase_date) ? payload.purchase_date as string : null,
+      straw_size: str(payload.straw_size),
+      is_sexed: Boolean(payload.is_sexed),
+      canister: str(payload.canister),
+      cane: str(payload.cane),
+      source: str(payload.source),
+      notes: str(payload.notes),
+    }).select('id').single()
+
+    if (error) return { error: error.message }
+    return {
+      confirmation: `${count} straw${count === 1 ? '' : 's'} of ${str(payload.sire_name)} logged into ${tank}.`,
+      table: 'semen_inventory',
+      rowId: (data as { id: string }).id,
+    }
+  },
+}
+
+/**
+ * Topping the tank up with liquid nitrogen.
+ *
+ * The nitrogen boils off whether or not anybody opens the tank, so this is a
+ * calendar job rather than a response to anything visible. By the time straws
+ * are warm the genetics in them are gone and no record will bring them back,
+ * which is why recording the fill also sets the reminder for the next one —
+ * a fill nobody books a successor for is how a tank is found empty.
+ */
+const recordTankService: WriteAction = {
+  name: 'record_tank_service',
+  tier: 'operations',
+  description:
+    'Record that the semen tank was filled with liquid nitrogen, and set the reminder for the next fill. ' +
+    "Use for 'filled the tank today', 'nitrogen went in on the 3rd, next one in 5 months'. " +
+    'Also takes an inspection.',
+  input: {
+    tank_name:     S('Which tank. Defaults to the only one in use when there is just one.'),
+    serviced_on:   D('Day it was filled. Defaults to today.'),
+    service_type:  EN(['nitrogen', 'inspection'], 'What was done. Defaults to a nitrogen fill.'),
+    interval_days: N('Days until the next one is due. Defaults to whatever was used last time for this tank.'),
+    vendor:        S('Who filled it.'),
+    cost:          N('What it cost.'),
+    notes:         S('Anything worth keeping.'),
+  },
+  required: [],
+
+  async prepare(input, ctx) {
+    const when = input.serviced_on == null ? ctx.today : (str(input.serviced_on) ?? '')
+    if (!isDate(when)) return { error: `"${input.serviced_on}" is not a date I can use.` }
+    if (when > ctx.today) return { error: 'That fill is in the future. Record it when it happens.' }
+
+    const kind = str(input.service_type) ?? 'nitrogen'
+    if (!['nitrogen', 'inspection'].includes(kind)) return { error: 'A nitrogen fill or an inspection?' }
+
+    const supabase = createAdminClient()
+
+    let tank = str(input.tank_name)
+    if (!tank) {
+      const { data: fromService } = await supabase.from('tank_service').select('tank_name').limit(50)
+      const { data: fromStraws } = await supabase.from('semen_inventory').select('tank_name').limit(200)
+      const names = [...new Set([
+        ...((fromService ?? []) as Array<{ tank_name: string | null }>).map(r => r.tank_name),
+        ...((fromStraws ?? []) as Array<{ tank_name: string | null }>).map(r => r.tank_name),
+      ].filter(Boolean) as string[])]
+      if (names.length === 1) tank = names[0]
+      else if (names.length === 0) return { error: 'Which tank? Name it the first time.' }
+      else return { error: `Which tank — ${names.join(', ')}?` }
+    }
+
+    // The interval carries forward from this tank's last fill, so it is set
+    // once rather than guessed at every time.
+    const { data: lastRow } = await supabase
+      .from('tank_service').select('interval_days, serviced_on')
+      .ilike('tank_name', tank).order('serviced_on', { ascending: false }).limit(1).maybeSingle()
+    const last = lastRow as { interval_days: number | null; serviced_on: string | null } | null
+
+    const interval = num(input.interval_days) ?? last?.interval_days ?? 150
+    if (!Number.isInteger(interval) || interval < 7 || interval > 730) {
+      return { error: `${interval} days between fills is not a schedule I can use. Somewhere between a week and two years.` }
+    }
+
+    const due = addDays(when, interval)
+    const cost = num(input.cost)
+
+    return {
+      summary:
+        `${kind === 'nitrogen' ? 'Nitrogen fill' : 'Inspection'} on ${tank}, ${when}` +
+        `${cost !== null ? `, ${money(cost)}` : ''} — next due ${due}` +
+        `${num(input.interval_days) === null && last?.interval_days ? ` (same ${interval}-day interval as last time)` : ` (${interval} days)`}`,
+      payload: {
+        tank_name: tank, service_type: kind, serviced_on: when, interval_days: interval,
+        due, vendor: str(input.vendor), cost, notes: str(input.notes),
+      },
+    }
+  },
+
+  async execute(payload, ctx) {
+    const tank = str(payload.tank_name)
+    if (!tank) return { error: 'That tank is not valid' }
+    if (!isDate(payload.serviced_on)) return { error: 'That service date is not valid' }
+    const interval = num(payload.interval_days)
+    if (interval === null || !Number.isInteger(interval) || interval < 7 || interval > 730) {
+      return { error: 'That interval is not valid' }
+    }
+
+    const supabase = db(ctx)
+    const { data, error } = await supabase.from('tank_service').insert({
+      tank_name: tank,
+      service_type: str(payload.service_type) ?? 'nitrogen',
+      serviced_on: payload.serviced_on as string,
+      interval_days: interval,
+      vendor: str(payload.vendor),
+      cost: num(payload.cost),
+      notes: str(payload.notes),
+    }).select('id').single()
+
+    if (error) return { error: error.message }
+
+    // The old reminder goes before the new one, or the tank collects one
+    // reminder per fill and the list stops meaning anything.
+    //
+    // Matched on the title, not just the type: the title carries the tank name,
+    // and filtering on type alone would clear the OTHER tank's reminder every
+    // time this one was filled. One tank today, but that is not a reason to
+    // write it wrong.
+    const title = `Nitrogen — ${tank}`
+    await supabase.from('reminders')
+      .update({ is_dismissed: true, dismissed_at: new Date().toISOString() })
+      .is('animal_id', null)
+      .eq('reminder_type', 'tank_service')
+      .eq('title', title)
+      .eq('is_dismissed', false)
+
+    const due = addDays(payload.serviced_on as string, interval)
+    await supabase.from('reminders').insert({
+      animal_id: null, reminder_type: 'tank_service', due_date: due,
+      title,
+      notes: `Last filled ${payload.serviced_on}. Every ${interval} days.`,
+      is_dismissed: false,
+    })
+
+    return {
+      confirmation: `Recorded. ${tank} is next due ${due}, and the reminder is set.`,
+      table: 'tank_service',
+      rowId: (data as { id: string }).id,
+    }
+  },
+}
+
 // ─── The registry ─────────────────────────────────────────────────────────────
 
 export const WRITE_ACTIONS: readonly WriteAction[] = [
@@ -1707,6 +2164,10 @@ export const WRITE_ACTIONS: readonly WriteAction[] = [
   createTreatment, createHealthEvent,
   // Reproduction
   recordBreeding, recordPregCheck, recordPregChecks, recordCalving, recordWeaning,
+  // Grazing — what the quarterly bill is built from
+  recordGrazing,
+  // The tank
+  addStraws, recordTankService,
   // Day to day
   createReminder, dismissReminder, createExpense,
   // Billing — drafts and reversals. Nothing here sends.

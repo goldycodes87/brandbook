@@ -12,12 +12,27 @@ export const dynamic = 'force-dynamic'
  * design. Two implementations of "which cows are open" would drift, and the
  * day they disagree is the day neither can be trusted.
  *
- * READ ONLY, FOR NOW
+ * WRITING, AND HOW IT IS FENCED
  *
- * The propose_* tools are filtered out below. Everything here answers
- * questions and changes nothing, which means there is no wrong answer this
- * endpoint can write into the records while we find out how it behaves.
- * Writing comes later, and keeps the propose-then-confirm split when it does.
+ * Reads are registered as themselves. Writes keep the propose-then-confirm
+ * split the app uses, with one change that the split depends on here: the
+ * prepared payload is stored server-side and confirming names its id.
+ *
+ * In the app a proposal round-trips through the browser — the tool returns a
+ * payload, a card shows it, the tap sends it back — so the thing confirmed is
+ * visibly the thing that was shown. Over a connector there is no card. If the
+ * model carried the payload between the two calls, it would be the one
+ * deciding what finally gets written, and nothing could compare that against
+ * what it read out loud. So propose_* writes the payload to ai_proposals and
+ * hands back an id; confirm_proposal(id) executes what is stored. The model
+ * chooses WHICH proposal to confirm and cannot edit one on the way through.
+ *
+ * Two things that are not changed by any of this: each action still
+ * re-validates its own payload at write time, and the proposals expire, so a
+ * confirmation that arrives an hour later is refused rather than applied to a
+ * herd that has moved on.
+ *
+ * Deletions and billing are deliberately not exposed — see NO_CONNECTOR below.
  *
  * AUTHENTICATION
  *
@@ -32,20 +47,44 @@ import { fromJsonSchema } from '@modelcontextprotocol/server'
 import { RANCHER_TOOLS } from '@/lib/rancher-ai/tools'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { checkMcpAuth, mcpAuthFailure } from '@/lib/mcp-auth'
+import { executeProposal } from '@/lib/rancher-ai/execute'
 
 export const maxDuration = 60
 
-/** Named in the change log if a write path is ever added here. */
+/** Named in the change log, so a connector write is attributable afterwards. */
 const ACTOR = 'Ranch Assistant (connector)'
 
 /**
- * The tools this door opens.
+ * Write actions this door does NOT open.
  *
- * Read tools only. The propose_* set is generated from WRITE_ACTIONS, so
- * matching on the prefix catches every one of them including any added later
- * — a new write action cannot appear here by being forgotten about.
+ * Not a judgement about the actions — they are all reachable in the app. It is
+ * a judgement about the door. Deleting an animal cascades into thirteen
+ * tables, and voiding or deleting an invoice moves money that somebody has
+ * already been told about; neither belongs behind a token on a phone, where
+ * the confirmation is a sentence rather than a screen.
+ *
+ * draft_quarterly_invoice is left out for a duller reason: it is the start of
+ * a billing run that Grant reviews on a page built for it, and proposing one
+ * from a truck would make that review the second place it was looked at.
  */
+const NO_CONNECTOR = new Set([
+  'propose_delete_animal',
+  'propose_delete_invoice',
+  'propose_void_invoice',
+  'propose_draft_quarterly_invoice',
+])
+
 const READ_TOOLS = RANCHER_TOOLS.filter(t => !t.spec.name.startsWith('propose_'))
+
+/**
+ * Write tools, by the same prefix rule the reads use in reverse — so a write
+ * action added later is exposed here by default and has to be named in
+ * NO_CONNECTOR to be held back. The alternative, an allowlist, fails quietly:
+ * a new action simply never appears and nobody finds out for a season.
+ */
+const WRITE_TOOLS = RANCHER_TOOLS.filter(
+  t => t.spec.name.startsWith('propose_') && !NO_CONNECTOR.has(t.spec.name),
+)
 
 /** Today where the cattle are. The tools take it rather than read a clock. */
 async function ranchToday(): Promise<string> {
@@ -96,6 +135,186 @@ const mcp = createMcpHandler(server => {
       },
     )
   }
+
+  // ── Writes: propose ─────────────────────────────────────────────────────
+  for (const tool of WRITE_TOOLS) {
+    const spec = tool.spec as { name: string; description?: string; input_schema?: unknown }
+
+    server.registerTool(
+      spec.name,
+      {
+        description:
+          `${spec.description ?? spec.name} ` +
+          'Prepares the change and returns a proposal_id — it does not save anything. ' +
+          'Read the summary back to the rancher and call confirm_proposal only after a clear yes.',
+        inputSchema: fromJsonSchema(
+          (spec.input_schema ?? { type: 'object', properties: {} }) as never,
+        ),
+        // Not read-only: it writes a proposal row. But it changes no record of
+        // the ranch, and that is the distinction a client should show its user.
+        annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+      },
+      async (input: unknown) => {
+        const today = await ranchToday()
+        const result = await tool.run((input ?? {}) as Record<string, unknown>, {
+          ranchId: null,
+          authUserId: '',
+          today,
+          actorName: ACTOR,
+        })
+
+        // prepare() refused — a bad tag, an impossible date, an animal that
+        // cannot be deleted. Hand back its own words; they were written to be
+        // read out.
+        if (result && typeof result === 'object' && 'error' in result) {
+          return { content: [{ type: 'text' as const, text: JSON.stringify(result, null, 1) }] }
+        }
+
+        const proposal = (result as { proposal?: { action: string; summary: string; payload: Record<string, unknown> } }).proposal
+        if (!proposal) {
+          return {
+            content: [{ type: 'text' as const, text: JSON.stringify({ error: 'That did not produce anything to confirm.' }, null, 1) }],
+          }
+        }
+
+        const { data, error } = await createAdminClient(ACTOR)
+          .from('ai_proposals')
+          .insert({
+            action: proposal.action,
+            summary: proposal.summary,
+            payload: proposal.payload as never,
+            source: 'mcp',
+            actor: ACTOR,
+          })
+          .select('id, expires_at')
+          .single()
+
+        if (error) {
+          return { content: [{ type: 'text' as const, text: JSON.stringify({ error: error.message }, null, 1) }] }
+        }
+
+        const row = data as { id: string; expires_at: string }
+        return {
+          content: [{ type: 'text' as const, text: JSON.stringify({
+            proposal_id: row.id,
+            summary: proposal.summary,
+            expires_at: row.expires_at,
+            needs_confirmation: true,
+            next: 'Read the summary back. On a clear yes, call confirm_proposal with this proposal_id. Anything short of yes: call cancel_proposal and say you left it alone.',
+          }, null, 1) }],
+        }
+      },
+    )
+  }
+
+  // ── Writes: confirm ─────────────────────────────────────────────────────
+  server.registerTool(
+    'confirm_proposal',
+    {
+      description:
+        'Save a proposal that was prepared earlier, after the rancher has said yes. ' +
+        'Takes only the proposal_id: what gets written is what was prepared, not anything passed here. ' +
+        'Only call this once you have read the summary back and heard a clear yes.',
+      inputSchema: fromJsonSchema({
+        type: 'object',
+        properties: {
+          proposal_id: { type: 'string', description: 'The proposal_id from the propose_ call.' },
+          heard: { type: 'string', description: "What the rancher actually said, word for word." },
+        },
+        required: ['proposal_id'],
+      } as never),
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+    },
+    async (input: unknown) => {
+      const args = (input ?? {}) as { proposal_id?: unknown; heard?: unknown }
+      const id = typeof args.proposal_id === 'string' ? args.proposal_id.trim() : ''
+      const say = (o: unknown) =>
+        ({ content: [{ type: 'text' as const, text: JSON.stringify(o, null, 1) }] })
+
+      if (!/^[0-9a-f-]{36}$/i.test(id)) return say({ error: 'That is not a proposal id I can use.' })
+
+      const supabase = createAdminClient(ACTOR)
+      const { data } = await supabase
+        .from('ai_proposals')
+        .select('id, action, summary, payload, expires_at, confirmed_at, cancelled_at')
+        .eq('id', id)
+        .maybeSingle()
+
+      const p = data as {
+        id: string; action: string; summary: string; payload: Record<string, unknown>
+        expires_at: string; confirmed_at: string | null; cancelled_at: string | null
+      } | null
+
+      if (!p) return say({ error: 'I cannot find that proposal.' })
+
+      // Already dealt with. Said plainly rather than refused blankly: a model
+      // that retries a confirm needs to know the record exists, not try again.
+      if (p.confirmed_at) {
+        return say({ already_saved: true, summary: p.summary, saved_at: p.confirmed_at,
+          note: 'This was already saved. Nothing was written twice.' })
+      }
+      if (p.cancelled_at) return say({ error: 'That proposal was cancelled.' })
+      if (Date.parse(p.expires_at) < Date.now()) {
+        return say({ error: 'That proposal has expired — it was prepared against the herd as it stood then. Propose it again.' })
+      }
+
+      const result = await executeProposal({
+        action: p.action,
+        payload: p.payload,
+        channel: 'connector',
+        conversationId: null,
+        authUserId: '',
+        actorName: ACTOR,
+        today: await ranchToday(),
+      })
+
+      // Marked only on success. A refused write leaves the proposal open so it
+      // can be fixed and confirmed again, rather than stranding the rancher
+      // with a dead id and a change that never happened.
+      if (result.ok) {
+        await supabase.from('ai_proposals').update({
+          confirmed_at: new Date().toISOString(),
+          result_table: result.table,
+          result_row: result.rowId,
+        }).eq('id', p.id)
+        return say({ saved: true, confirmation: result.confirmation })
+      }
+      return say({ error: result.error, proposal_id: p.id,
+        note: 'Nothing was saved. The proposal is still open if the problem can be fixed.' })
+    },
+  )
+
+  server.registerTool(
+    'cancel_proposal',
+    {
+      description:
+        'Throw away a proposal the rancher did not agree to. ' +
+        'Call this on anything short of a clear yes, then say you have left it alone.',
+      inputSchema: fromJsonSchema({
+        type: 'object',
+        properties: { proposal_id: { type: 'string', description: 'The proposal_id to discard.' } },
+        required: ['proposal_id'],
+      } as never),
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+    },
+    async (input: unknown) => {
+      const args = (input ?? {}) as { proposal_id?: unknown }
+      const id = typeof args.proposal_id === 'string' ? args.proposal_id.trim() : ''
+      const say = (o: unknown) =>
+        ({ content: [{ type: 'text' as const, text: JSON.stringify(o, null, 1) }] })
+      if (!/^[0-9a-f-]{36}$/i.test(id)) return say({ error: 'That is not a proposal id I can use.' })
+
+      const { data } = await createAdminClient(ACTOR)
+        .from('ai_proposals')
+        .update({ cancelled_at: new Date().toISOString() })
+        .eq('id', id).is('confirmed_at', null).is('cancelled_at', null)
+        .select('id').maybeSingle()
+
+      return data
+        ? say({ cancelled: true, note: 'Nothing was written.' })
+        : say({ note: 'Nothing to cancel — that proposal was already saved, already cancelled, or does not exist.' })
+    },
+  )
 }, {
   // What the connector calls itself. Without this it announces itself as
   // "mcp-typescript server on vercel", which is the library's default and
@@ -104,11 +323,13 @@ const mcp = createMcpHandler(server => {
   // Read by the assistant before it calls anything, so the boundaries are
   // stated once here rather than repeated in every skill that uses this.
   instructions: [
-    'BrandBook is the record system for this cattle ranch. These tools read it; none of them change anything.',
+    'BrandBook is the record system for this cattle ranch. Tools without a propose_ prefix read it and change nothing.',
     'Figures come from the tools. Never estimate a head count, a dollar amount, a due date or a calving date — call the tool and read what it says.',
     'A tag number is not unique on its own: two animals can share one in different tag colours, so say the colour back when a number is shared.',
     'For anything about several animals use herd_status once, not animal_detail over and over.',
-    'To record something — a preg check, a sale, an expense — say so plainly: it has to be done in BrandBook itself or by the assistant inside it. This connector cannot write.',
+    'Writing is two steps and both are required. A propose_ tool prepares the change and returns a proposal_id; nothing is saved yet. Read the summary back in full, and only on a clear yes call confirm_proposal with that id. Anything short of a yes is a no: call cancel_proposal and say you have left it alone.',
+    'Never describe a change as done before confirm_proposal has come back saying saved. Proposals expire after half an hour.',
+    'Deleting animals and anything touching invoices are not available here on purpose. Say they have to be done in BrandBook itself.',
   ].join('\n'),
 })
 

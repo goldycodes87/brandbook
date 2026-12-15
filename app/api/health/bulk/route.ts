@@ -137,10 +137,12 @@ export async function POST(req: NextRequest) {
   }
 
   const date = event_date || new Date().toISOString().slice(0, 10)
-  const withdrawalClearDate = withdrawal_days
-    ? addDays(date, Number(withdrawal_days))
-    : null
 
+  // No withdrawal_clear_date here. The column is generated ALWAYS as
+  // (event_date + withdrawal_days), so Postgres refuses an insert that
+  // supplies one -- this route computed it by hand and sent it, which means
+  // every bulk health entry with a withdrawal on it was being rejected.
+  // Dropping it changes no value: the database does the same arithmetic.
   const healthRows = animalIds.map((animal_id: string) => ({
     animal_id,
     event_type,
@@ -149,7 +151,6 @@ export async function POST(req: NextRequest) {
     dose_amount: dose_amount || null,
     dose_unit: dose_unit || null,
     withdrawal_days: withdrawal_days || null,
-    withdrawal_clear_date: withdrawalClearDate,
     administered_by: administered_by || null,
     notes: notes || null,
   }))

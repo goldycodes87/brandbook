@@ -718,6 +718,116 @@ const compareAcrossBreed: RancherTool = {
 }
 
 /**
+ * What is in the tank, and when it next needs nitrogen.
+ *
+ * Two questions that look unrelated and are not: a tank that runs dry does not
+ * tell you, it just quietly ruins everything in it. The straws are the value;
+ * the fill date is whether that value still exists. So they are answered
+ * together, and the days-overdue figure is stated rather than left to be
+ * worked out from two dates.
+ */
+const tankStatus: RancherTool = {
+  spec: {
+    name: 'tank_status',
+    description:
+      "What is in the semen tank and when it is next due liquid nitrogen. " +
+      "Use for 'what's in the tank', 'how many straws of Hot Lava have I got', " +
+      "'when do I need to fill the tank', 'is the nitrogen due'.",
+    input_schema: {
+      type: 'object',
+      properties: {
+        tank: { type: 'string', description: 'Which tank. Omit for all of them.' },
+      },
+    },
+  },
+  async run(input, ctx) {
+    const supabase = createAdminClient()
+    const wanted = str(input.tank)
+
+    let q = supabase
+      .from('semen_inventory')
+      .select('sire_name, reg_number, straw_count, tank_name, canister, cane, straw_size, is_sexed, price_per_straw')
+      .order('sire_name')
+      .limit(500)
+    if (wanted) q = q.ilike('tank_name', `%${wanted}%`)
+
+    const { data: strawRows, error } = await q
+    if (error) return { error: error.message }
+
+    const straws = (strawRows ?? []) as Array<{
+      sire_name: string | null; reg_number: string | null; straw_count: number | null
+      tank_name: string | null; canister: string | null; cane: string | null
+      straw_size: string | null; is_sexed: boolean | null; price_per_straw: number | null
+    }>
+
+    const { data: serviceRows } = await supabase
+      .from('tank_service')
+      .select('tank_name, service_type, serviced_on, interval_days, vendor, cost')
+      .order('serviced_on', { ascending: false })
+      .limit(100)
+
+    const services = (serviceRows ?? []) as Array<{
+      tank_name: string; service_type: string; serviced_on: string
+      interval_days: number; vendor: string | null; cost: number | null
+    }>
+
+    const shift = (date: string, days: number) => {
+      const d = new Date(`${date}T00:00:00Z`)
+      d.setUTCDate(d.getUTCDate() + days)
+      return d.toISOString().slice(0, 10)
+    }
+    const daysBetween = (a: string, b: string) =>
+      Math.round((Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / 86_400_000)
+
+    const names = [...new Set([
+      ...straws.map(s => s.tank_name).filter(Boolean) as string[],
+      ...services.map(s => s.tank_name),
+    ])].filter(n => !wanted || n.toLowerCase().includes(wanted.toLowerCase()))
+
+    const tanks = names.map(name => {
+      const inIt = straws.filter(s => (s.tank_name ?? '') === name)
+      const lastFill = services.find(s => s.tank_name === name && s.service_type === 'nitrogen')
+
+      const due = lastFill ? shift(lastFill.serviced_on, lastFill.interval_days) : null
+      const daysAway = due ? daysBetween(ctx.today, due) : null
+
+      return {
+        tank: name,
+        straws_on_hand: inIt.reduce((n, s) => n + (s.straw_count ?? 0), 0),
+        bulls: inIt.filter(s => (s.straw_count ?? 0) > 0).map(s => ({
+          sire: s.sire_name, straws: s.straw_count, reg: s.reg_number || undefined,
+          size: s.straw_size || undefined, sexed: s.is_sexed || undefined,
+          canister: s.canister || undefined, cane: s.cane || undefined,
+        })),
+        nitrogen: lastFill
+          ? {
+              last_filled: lastFill.serviced_on,
+              every_days: lastFill.interval_days,
+              next_due: due,
+              // Said plainly rather than left as two dates to subtract. A tank
+              // that is overdue is the one fact on this screen that matters.
+              status: daysAway === null ? 'unknown'
+                : daysAway < 0 ? `OVERDUE by ${-daysAway} days`
+                : daysAway === 0 ? 'due today'
+                : daysAway <= 14 ? `due in ${daysAway} days`
+                : `fine for another ${daysAway} days`,
+              filled_by: lastFill.vendor || undefined,
+            }
+          : {
+              status: 'never recorded',
+              note: 'No nitrogen fill has ever been logged for this tank, so nothing can say when the next one is due. Record one with propose_record_tank_service.',
+            },
+      }
+    })
+
+    if (tanks.length === 0) {
+      return { note: wanted ? `No tank matching "${wanted}".` : 'There are no tanks on record.' }
+    }
+    return { today: ctx.today, count: tanks.length, tanks }
+  },
+}
+
+/**
  * Dates, worked out rather than looked up.
  *
  * Every other tool here reads a record. This one answers the question that has
@@ -1169,6 +1279,7 @@ export const RANCHER_TOOLS: RancherTool[] = [
   herdStatus,
   breedingDates,
   compareAcrossBreed,
+  tankStatus,
   expenseSummary,
   listReminders,
   searchSires,

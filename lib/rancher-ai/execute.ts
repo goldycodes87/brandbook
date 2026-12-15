@@ -26,7 +26,13 @@ export type ExecuteResult =
 export async function executeProposal(opts: {
   action: string
   payload: Record<string, unknown>
-  channel: 'text' | 'voice'
+  /**
+   * How the confirmation arrived. These are not equally strong and the log is
+   * where that shows: a tap happened on a screen showing the whole proposal,
+   * a spoken yes followed a read-back, and 'connector' means an assistant
+   * outside this app confirmed a proposal it had stored by id.
+   */
+  channel: 'text' | 'voice' | 'connector'
   conversationId: string | null
   authUserId: string
   /** Falls back onto administered_by when the rancher did not name somebody. */
