@@ -48,6 +48,13 @@ import { RANCHER_TOOLS } from '@/lib/rancher-ai/tools'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { checkMcpAuth, mcpAuthFailure } from '@/lib/mcp-auth'
 import { executeProposal } from '@/lib/rancher-ai/execute'
+import {
+  SHARED_DOMAIN_RULES,
+  EPD_RULES,
+  DATES_WORKED_OUT,
+  NOTHING_IS_DONE_UNTIL_CONFIRMED,
+  NOT_YOURS_TO_ADVISE,
+} from '@/lib/rancher-ai/domain-rules'
 
 export const maxDuration = 60
 
@@ -322,14 +329,23 @@ const mcp = createMcpHandler(server => {
   serverInfo: { name: 'BrandBook', version: '1.0.0' },
   // Read by the assistant before it calls anything, so the boundaries are
   // stated once here rather than repeated in every skill that uses this.
+  // The rules about the DATA come from lib/rancher-ai/domain-rules.ts, shared
+  // word for word with the assistant inside the app. They were duplicated here
+  // and had already started to read differently; a tag-colour rule fixed in one
+  // copy and not the other is how an assistant ends up insisting a cow cannot
+  // be written to. Only the rules about THIS DOOR are written here.
   instructions: [
     'BrandBook is the record system for this cattle ranch. Tools without a propose_ prefix read it and change nothing.',
-    'Figures come from the tools. Never estimate a head count, a dollar amount, a due date or a calving date — call the tool and read what it says.',
-    'A tag number is not unique on its own: two animals can share one in different tag colours, so say the colour back when a number is shared.',
-    'For anything about several animals use herd_status once, not animal_detail over and over.',
-    'Writing is two steps and both are required. A propose_ tool prepares the change and returns a proposal_id; nothing is saved yet. Read the summary back in full, and only on a clear yes call confirm_proposal with that id. Anything short of a yes is a no: call cancel_proposal and say you have left it alone.',
-    'Never describe a change as done before confirm_proposal has come back saying saved. Proposals expire after half an hour.',
+    ...SHARED_DOMAIN_RULES,
+    DATES_WORKED_OUT,
+    // Included because this connector exposes compare_across_breed. Without
+    // them an assistant reads a Hereford +72 against a Red Angus +20 and calls
+    // the Hereford the heavier-growing bull; adjusted they are 3.8 and 16.2.
+    ...EPD_RULES,
+    NOTHING_IS_DONE_UNTIL_CONFIRMED,
+    'Here that confirmation is a stored proposal, and both steps are required. A propose_ tool prepares the change and returns a proposal_id; nothing is saved yet. Read the summary back in full, and only on a clear yes call confirm_proposal with that id. Anything short of a yes is a no: call cancel_proposal and say you have left it alone. Proposals expire after half an hour.',
     'Deleting animals and anything touching invoices are not available here on purpose. Say they have to be done in BrandBook itself.',
+    NOT_YOURS_TO_ADVISE,
   ].join('\n'),
 })
 
