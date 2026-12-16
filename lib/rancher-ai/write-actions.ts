@@ -1606,18 +1606,32 @@ const createExpense: WriteAction = {
       return { error: `"${categoryName}" attaches to an animal. Which one?` }
     }
 
+    // With no category there is no category type to honour or contradict, so
+    // the row's own shape decides -- and an owner handed in deliberately must
+    // not be quietly dropped.
+    //
+    // It was, and worse than it looked. prepare() read whoPays off catType, so
+    // an owner with no category produced a proposal that said "split across the
+    // herd" -- while execute() fell back to owner_id and wrote the row as
+    // owner_specific. Confirming it would have put the WHOLE cost of a sack of
+    // chicken feed on Doug, from a proposal that promised it was shared. The
+    // fix is that one value now decides both.
+    const kind = catType
+      ?? (ownerId ? 'owner_specific' : animalId ? 'animal_specific' : 'shared')
+
     const whoPays =
-      catType === 'owner_specific' ? ` · all of it on ${ownerName}`
+      kind === 'owner_specific' ? ` · all of it on ${ownerName}`
       : animalLabel ? ` · ${animalLabel} only`
       : ' · split across the herd'
 
     return {
       summary: `${description} — ${money(amount)} on ${when}` +
-               `${str(input.vendor) ? ` from ${str(input.vendor)}` : ''}${whoPays}`,
+               `${str(input.vendor) ? ` from ${str(input.vendor)}` : ''}${whoPays}` +
+               (categoryId ? '' : ' · no category, so it bills as "Uncategorised"'),
       payload: {
         description, total_amount: amount, expense_date: when,
         vendor: str(input.vendor), category_id: categoryId, category_name: categoryName,
-        animal_id: animalId, owner_id: ownerId, expense_kind: catType,
+        animal_id: animalId, owner_id: ownerId, expense_kind: kind,
       },
     }
   },
@@ -1656,8 +1670,13 @@ const createExpense: WriteAction = {
 
     if (error) return { error: error.message }
     return {
+      // Says what actually happened to the money. This read "It will be split
+      // across owners" on every expense without a tag, which meant a $20 preg
+      // check booked entirely to one owner was confirmed as a herd split.
       confirmation: `Recorded — ${money(amount)} on ${when}.` +
-        (payload.animal_id ? '' : ' It will be split across owners when the quarter is billed.'),
+        (kind === 'owner_specific' ? ' All of it is on that owner\'s bill.'
+         : kind === 'animal_specific' ? ' It is on whoever owns that animal.'
+         : ' It will be split across owners when the quarter is billed.'),
       table: 'lease_expenses',
       rowId: (data as { id: string }).id,
     }

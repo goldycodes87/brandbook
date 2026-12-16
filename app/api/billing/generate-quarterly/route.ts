@@ -5,6 +5,7 @@ import { createAdminClient } from '@/lib/supabase/admin'
 import { loadQuarterAllocations, quarterRange, type ExpenseMeta } from '@/lib/expense-allocation-data'
 import type { Allocation } from '@/lib/expense-allocation'
 import { fmtDate } from '@/lib/format'
+import { countBillableUnits } from '@/lib/lease-calculations'
 import { buildExpenseSections, invoiceTotal, type LineItem } from '@/lib/invoice-line-items'
 
 export async function POST(req: NextRequest) {
@@ -64,15 +65,11 @@ export async function POST(req: NextRequest) {
 
   type OwnerAnimal = { id: string; sex: string | null; weaning_date: string | null; dam_id: string | null }
   const ownerAnimalsFull = (ownerAnimalsAll ?? []) as unknown as OwnerAnimal[]
-  const ownerAnimalIdSet = new Set(ownerAnimalsFull.map(a => a.id))
 
-  const billingPairCalves = ownerAnimalsFull.filter(a =>
-    a.sex?.toLowerCase() === 'calf' &&
-    !a.weaning_date &&
-    a.dam_id &&
-    ownerAnimalIdSet.has(a.dam_id)
-  )
-  const billableUnits    = ownerAnimalsFull.length - billingPairCalves.length
+  // countBillableUnits is shared with the AI tools, so "what Doug owes for
+  // grazing" cannot be one number here and another when he asks.
+  const { units: billableUnits, pairCalves: billingPairCalfCount } =
+    countBillableUnits(ownerAnimalsFull)
   const quarterlyGrazing = billableUnits * monthlyRate * 3
 
   const sexBreakdown: Record<string, number> = {}
@@ -93,8 +90,8 @@ export async function POST(req: NextRequest) {
   // this the generator bills head count as it stands today, which for a man
   // selling out is exactly the wrong number.
   if (!expenses_only && billableUnits > 0 && monthlyRate > 0) {
-    const pairNote = billingPairCalves.length > 0
-      ? ` (${billingPairCalves.length} pair calf${billingPairCalves.length > 1 ? 's' : ''} counted as 1 unit with dam)`
+    const pairNote = billingPairCalfCount > 0
+      ? ` (${billingPairCalfCount} pair calf${billingPairCalfCount > 1 ? 's' : ''} counted as 1 unit with dam)`
       : ''
     lineItems.push({
       description: `Grazing Per Head/Month (Q${billing_quarter} ${2000 + billing_year} — ${bStartLabel} – ${bEndLabel})${pairNote}`,
@@ -258,7 +255,7 @@ export async function POST(req: NextRequest) {
     line_items:        lineItems,
     total,
     sex_breakdown:     sexBreakdown,
-    pair_calves:       billingPairCalves.length,
+    pair_calves:       billingPairCalfCount,
     herd_pct:          Math.round(ownerHerdPct * 1000) / 10,
     // Shown so a trimmed invoice reads as deliberate rather than as a
     // number that quietly came up short.

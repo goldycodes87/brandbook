@@ -93,6 +93,29 @@ export function calcTotalDaysWithCalves(
   )
 }
 
+/**
+ * Billable units for an owner's grazing fee: head, less calves still on a dam
+ * the same owner holds.
+ *
+ * A pair bills as one unit. This lived inline in the quarterly invoice
+ * generator, which made it impossible for anything else — the AI tools, a
+ * preview — to state what the fee WOULD be without re-deriving the rule and
+ * getting it slightly different. One owner's grazing read two ways is exactly
+ * the bug that had Doug looking unbilled.
+ */
+export function countBillableUnits(
+  animals: Array<{ id: string; sex: string | null; weaning_date: string | null; dam_id: string | null }>,
+): { units: number; pairCalves: number; head: number } {
+  const ids = new Set(animals.map(a => a.id))
+  const pairCalves = animals.filter(a =>
+    a.sex?.toLowerCase() === 'calf' &&
+    !a.weaning_date &&
+    a.dam_id &&
+    ids.has(a.dam_id)
+  ).length
+  return { units: animals.length - pairCalves, pairCalves, head: animals.length }
+}
+
 export function getRateLabel(
   rateType: string | null,
   lease: {

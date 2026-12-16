@@ -4,6 +4,7 @@ import { buildAllocationReport } from '@/lib/expense-allocation-report'
 import { asAnimalSex, asAnimalStatus } from '@/lib/db-enums'
 import { WRITE_ACTIONS, toolSpecFor } from '@/lib/rancher-ai/write-actions'
 import { GESTATION_DAYS, CALVING_LEAD_DAYS } from '@/lib/preg-check-followup'
+import { countBillableUnits } from '@/lib/lease-calculations'
 import {
   adjustEpd, AB_TRAITS, TRAIT_LABEL, TRAIT_COLUMN,
   TABLE_EDITION, TABLE_SOURCE, TABLE_URL, type AbTrait,
@@ -185,6 +186,42 @@ async function matchOwner(supabase: DB, term: string) {
 const ownerLabel = (o: { company_name: string | null; owner_name: string | null; name: string | null }) =>
   o.company_name || o.owner_name || o.name || 'Unnamed owner'
 
+/**
+ * `animals.owner_id` is NULL for the ranch's own cattle.
+ *
+ * That is the stored convention and it is load-bearing: the P&L, Schedule F
+ * and home-lease-billing routes all read NULL to tell a lessor's animal from
+ * one of Grant's, and lib/expense-allocation.ts already folds NULL into the
+ * `is_self` owner so the money lands in one column. The column is therefore
+ * left alone and resolved HERE, at the point where a person asks a question.
+ *
+ * Without this, find_animals(owner: "Legacy Land & Cattle (Me)") matched the
+ * owner row, filtered on owner_id = that row, and answered "Nothing matched"
+ * about twelve head standing in the home pasture — a confident zero, which is
+ * the worst thing a herd tool can return.
+ */
+const ownedByRanch = (match: { id: string; is_self: boolean | null }) => Boolean(match.is_self)
+
+/** Owner labels by id, plus the name that `owner_id` NULL stands for. */
+async function ownerLabels(supabase: DB): Promise<{ byId: Map<string, string>; ranch: string }> {
+  const { data } = await supabase
+    .from('grazing_owners')
+    .select('id, name, company_name, owner_name, is_self')
+
+  const rows = (data ?? []) as Array<{
+    id: string; name: string | null; company_name: string | null
+    owner_name: string | null; is_self: boolean | null
+  }>
+
+  const self = rows.find(o => o.is_self)
+  return {
+    byId: new Map(rows.map(o => [o.id, ownerLabel(o)])),
+    // Named rather than "the home ranch" so the answer uses the same words as
+    // the owner list, the invoices and the expense splits.
+    ranch: self ? ownerLabel(self) : 'the home ranch',
+  }
+}
+
 // ─── Tools ────────────────────────────────────────────────────────────────────
 
 const findAnimals: RancherTool = {
@@ -210,6 +247,7 @@ const findAnimals: RancherTool = {
     const supabase = createAdminClient()
     let ownerId: string | null = null
     let ownerName = ''
+    let ownerIsRanch = false
 
     if (str(input.owner)) {
       const { match, candidates } = await matchOwner(supabase, str(input.owner))
@@ -220,6 +258,7 @@ const findAnimals: RancherTool = {
       }
       ownerId = match.id
       ownerName = ownerLabel(match)
+      ownerIsRanch = ownedByRanch(match)
     }
 
     const limit = Math.min(Math.max(num(input.limit) ?? 50, 1), 200)
@@ -245,7 +284,10 @@ const findAnimals: RancherTool = {
     if (askedStatus)           q = q.eq('status', askedStatus)
     else if (!byTag)           q = q.eq('status', 'active')
 
-    if (ownerId)               q = q.eq('owner_id', ownerId)
+    // The ranch's own animals carry owner_id NULL, so asking for them by name
+    // has to take both. See ownedByRanch.
+    if (ownerId && ownerIsRanch) q = q.or(`owner_id.is.null,owner_id.eq.${ownerId}`)
+    else if (ownerId)            q = q.eq('owner_id', ownerId)
     const wantedSex = asAnimalSex(str(input.sex).toLowerCase())
     if (wantedSex)             q = q.eq('sex', wantedSex)
     if (input.on_cull_list)    q = q.not('cull_flagged_at', 'is', null)
@@ -255,6 +297,8 @@ const findAnimals: RancherTool = {
     if (error) return { error: error.message }
 
     const rows = (data ?? []) as Array<Record<string, unknown>>
+    const labels = await ownerLabels(supabase)
+
     return {
       count: rows.length,
       owner: ownerName || 'the whole herd',
@@ -268,6 +312,9 @@ const findAnimals: RancherTool = {
         // were still on the ground.
         status: a.status,
         tag_color: a.ear_tag_color,
+        // Named on every row, so "whose cow is this" never needs a second call
+        // and a ranch-owned animal reads as owned rather than as a blank.
+        owner: a.owner_id ? (labels.byId.get(a.owner_id as string) ?? 'unknown owner') : labels.ranch,
         on_cull_list: Boolean(a.cull_flagged_at),
         cull_reason:  a.cull_reason || null,
       })),
@@ -320,6 +367,7 @@ const calvingSchedule: RancherTool = {
 
     let ownerId: string | null = null
     let ownerName = ''
+    let ownerIsRanch = false
     if (str(input.owner)) {
       const { match, candidates } = await matchOwner(supabase, str(input.owner))
       if (!match) {
@@ -329,11 +377,15 @@ const calvingSchedule: RancherTool = {
       }
       ownerId = match.id
       ownerName = ownerLabel(match)
+      ownerIsRanch = ownedByRanch(match)
     }
 
     // A sold or dead cow's old due date is not news.
     const live = rows.filter(r => r.animals && r.animals.status === 'active')
-    const scoped = ownerId ? live.filter(r => r.animals?.owner_id === ownerId) : live
+    // NULL owner_id is the ranch's own, so "what of mine is due" has to take it.
+    const scoped = ownerId
+      ? live.filter(r => (r.animals?.owner_id ?? null) === ownerId || (ownerIsRanch && !r.animals?.owner_id))
+      : live
 
     return {
       period: range.label,
@@ -352,13 +404,123 @@ const calvingSchedule: RancherTool = {
   },
 }
 
+type InvoiceLine = { description?: string | null; amount?: number | null; quantity?: number | null; unit_price?: number | null }
+
+type InvoiceRow = {
+  invoice_number: string | null
+  status: string | null
+  invoice_quarter: number | null
+  expense_quarter: number | null
+  expense_year: number | null
+  period_start: string | null
+  period_end: string | null
+  total_amount: number | null
+  line_items: unknown
+}
+
+/** The grazing fee is the first line on a quarterly invoice and starts with this word. */
+const GRAZING_LINE = /^grazing/i
+
+/**
+ * An owner's grazing fee for a quarter — head count times the contract rate,
+ * times three months.
+ *
+ * It has to be read separately from the expense shares because it is not an
+ * expense: the quarterly generator computes it from grazing_contracts and
+ * writes it straight into invoices.line_items, so it never appears in
+ * expense_allocations and buildAllocationReport cannot see it.
+ *
+ * That gap is not academic. owner_bill reported only the allocation side, the
+ * assistant read Doug's $1,429.65 invoice as $529.65, concluded he was never
+ * charged the $50/head/month he has been paying since June, and filed it as a
+ * billing bug. Nothing was wrong with the billing. The tool simply could not
+ * see the biggest line on the page.
+ */
+async function grazingForQuarter(
+  supabase: DB,
+  owner: { id: string; label: string; is_self: boolean | null },
+  quarter: number,
+  year: number,
+  invoices: InvoiceRow[],
+): Promise<ToolResult> {
+  const period = `Q${quarter} ${year}`
+
+  // The ranch does not bill itself, so there is no fee to look for and an
+  // empty answer here would read as a missing charge.
+  if (owner.is_self) {
+    return { for_period: period, status: 'not billed', why: `${owner.label} is the ranch itself — it pays no grazing fee.` }
+  }
+
+  // Grazing is billed a quarter ahead, so the invoice carrying Q4's grazing is
+  // the one whose PERIOD is Q4 — not the one whose expense quarter is.
+  const billed = invoices
+    .filter(i => i.invoice_quarter === quarter && (i.period_start ?? '').slice(0, 4) === String(year))
+    .flatMap(i =>
+      (Array.isArray(i.line_items) ? (i.line_items as InvoiceLine[]) : [])
+        .filter(l => GRAZING_LINE.test(String(l.description ?? '')))
+        .map(l => ({
+          amount:   money(Number(l.amount) || 0),
+          head:     l.quantity ?? null,
+          rate:     l.unit_price != null ? `${money(Number(l.unit_price))}/head/month` : null,
+          status:   i.status,
+          invoice:  i.invoice_number,
+          as_billed: l.description ?? null,
+        })),
+    )
+
+  if (billed.length > 0) {
+    return { for_period: period, status: 'billed', charges: billed }
+  }
+
+  // Nothing billed yet — say what it would come to, so "no grazing on this
+  // invoice" can be told apart from "nobody has raised the invoice".
+  const { data: contract } = await supabase
+    .from('grazing_contracts')
+    .select('rate_per_head_month')
+    .eq('owner_id', owner.id)
+    .eq('is_active', true)
+    .maybeSingle()
+
+  const rate = Number((contract as { rate_per_head_month: number | null } | null)?.rate_per_head_month ?? 0)
+  if (rate <= 0) {
+    return {
+      for_period: period,
+      status: 'no rate set',
+      why: `${owner.label} has no active grazing contract with a per-head rate, so nothing would be charged. Set one in Settings → Grazing.`,
+    }
+  }
+
+  const { data: herd } = await supabase
+    .from('animals')
+    .select('id, sex, weaning_date, dam_id')
+    .eq('owner_id', owner.id)
+    .eq('status', 'active')
+
+  const { units, pairCalves, head } = countBillableUnits(
+    (herd ?? []) as Array<{ id: string; sex: string | null; weaning_date: string | null; dam_id: string | null }>,
+  )
+
+  return {
+    for_period:  period,
+    status:      'not billed yet',
+    rate:        `${money(rate)}/head/month`,
+    would_be:    money(units * rate * 3),
+    head_count:  units === head
+      ? `${head} head`
+      : `${units} billable units (${head} head, ${pairCalves} pair calf${pairCalves === 1 ? '' : 's'} billing with their dams)`,
+    why: `No invoice has been raised carrying ${period} grazing. At today's head count it would be ${money(units * rate * 3)}.`,
+  }
+}
+
 const ownerBill: RancherTool = {
   spec: {
     name: 'owner_bill',
     description:
       "What an owner owes for a quarter, as it stands right now. Use for 'how much is the expected bill " +
-      "for Q3 for Andy Holloman'. Separates what has been invoiced from what is still pending, " +
-      'because pending can still change.',
+      "for Q3 for Andy Holloman'. Returns BOTH halves of the bill: the grazing fee " +
+      '(head count times the per-head-month rate — billed a quarter ahead) and the share of ranch ' +
+      'expenses, which are billed a quarter behind. Separates what has been invoiced from what is ' +
+      'still pending, because pending can still change.',
     input_schema: {
       type: 'object',
       properties: {
@@ -382,6 +544,49 @@ const ownerBill: RancherTool = {
     const quarter = num(input.quarter) ?? Math.floor((todayMonth - 1) / 3) + 1
     const year    = num(input.year)    ?? Number(ctx.today.slice(0, 4))
 
+    // Every live invoice this owner has, read once and used for both the
+    // grazing lookup and the list below. Voided ones are left out — they are
+    // superseded paper, and showing one next to its replacement reads as a
+    // double charge.
+    const { data: invoiceRows } = await supabase
+      .from('invoices')
+      .select('invoice_number, status, invoice_quarter, expense_quarter, expense_year, ' +
+              'period_start, period_end, total_amount, line_items')
+      .eq('owner_id', match.id)
+      .neq('status', 'void')
+      .order('period_start')
+
+    const invoices = (invoiceRows ?? []) as unknown as InvoiceRow[]
+
+    const grazing = await grazingForQuarter(
+      supabase,
+      { id: match.id, label: ownerLabel(match), is_self: match.is_self },
+      quarter, year, invoices,
+    )
+
+    // Invoices that touch this quarter from either side, so the whole-invoice
+    // totals are visible and a section subtotal can never be mistaken for one.
+    const touching = invoices
+      .filter(i =>
+        (i.invoice_quarter === quarter && (i.period_start ?? '').slice(0, 4) === String(year)) ||
+        (i.expense_quarter === quarter && i.expense_year === year % 100),
+      )
+      .map(i => {
+        const lines = Array.isArray(i.line_items) ? (i.line_items as InvoiceLine[]) : []
+        const hasGrazing = lines.some(l => GRAZING_LINE.test(String(l.description ?? '')))
+        return {
+          invoice: i.invoice_number,
+          status:  i.status,
+          covers: [
+            hasGrazing ? `Q${i.invoice_quarter} ${(i.period_start ?? '').slice(0, 4)} grazing` : null,
+            i.expense_quarter ? `Q${i.expense_quarter} 20${String(i.expense_year).padStart(2, '0')} expenses` : null,
+          ].filter(Boolean).join(' + ') || null,
+          // The WHOLE invoice. A section subtotal read as the total is how
+          // $1,429.65 got reported as $529.65.
+          invoice_total: money(Number(i.total_amount) || 0),
+        }
+      })
+
     const report = await buildAllocationReport(supabase, { quarter, year, ownerId: match.id })
     const summary = report.owners.find(o => o.owner_id === match.id)
 
@@ -389,7 +594,9 @@ const ownerBill: RancherTool = {
       return {
         owner: ownerLabel(match),
         period: `Q${quarter} ${year}`,
-        note: `Nothing is allocated to ${ownerLabel(match)} for Q${quarter} ${year} yet.`,
+        grazing,
+        expenses: { note: `No ranch expenses are allocated to ${ownerLabel(match)} for Q${quarter} ${year} yet.` },
+        invoices: touching.length ? touching : undefined,
       }
     }
 
@@ -410,13 +617,29 @@ const ownerBill: RancherTool = {
       }
     }
 
+    // Grazing and expenses are deliberately separate objects rather than four
+    // bare money fields at the top. A flat `total` that silently meant
+    // "expenses only" is what got read as the whole bill.
+    const grazingBilled = Array.isArray(grazing.charges)
+      ? (grazing.charges as Array<{ amount: string }>)
+          .reduce((s, c) => s + (Number(String(c.amount).replace(/[^0-9.-]/g, '')) || 0), 0)
+      : 0
+
     return {
       owner:  ownerLabel(match),
       period: `Q${quarter} ${year}`,
-      pending:  money(summary.pending),
-      invoiced: money(summary.invoiced),
-      paid:     money(summary.paid),
-      total:    money(summary.total),
+      grazing,
+      expenses: {
+        pending:  money(summary.pending),
+        invoiced: money(summary.invoiced),
+        paid:     money(summary.paid),
+        total:    money(summary.total),
+      },
+      bill_total: money(summary.total + grazingBilled),
+      how_it_works:
+        `Q${quarter} grazing is charged ahead on the Q${quarter} invoice; Q${quarter} expenses are ` +
+        'charged behind, on the NEXT quarter\'s invoice. One invoice therefore carries two different ' +
+        'quarters, which is why its total is larger than either half.',
       // The model should be able to say WHAT the bill is made of, not just how big.
       lines: mine
         .map(r => ({
@@ -430,6 +653,7 @@ const ownerBill: RancherTool = {
           status: r.status,
           invoice: r.invoice_number,
         })),
+      invoices: touching.length ? touching : undefined,
       caveat: summary.pending > 0
         ? 'Pending shares are calculated live and can still move as expenses are added or animals change hands.'
         : undefined,
@@ -540,10 +764,8 @@ const animalDetail: RancherTool = {
 
     const animal = picked
 
-    const [owner, weights, health, repro] = await Promise.all([
-      animal.owner_id
-        ? supabase.from('grazing_owners').select('name, company_name, owner_name').eq('id', animal.owner_id as string).maybeSingle()
-        : Promise.resolve({ data: null }),
+    const [labels, weights, health, repro] = await Promise.all([
+      ownerLabels(supabase),
       supabase.from('weights').select('weighed_at, weight_lbs').eq('animal_id', animal.id as string)
         .order('weighed_at', { ascending: false }).limit(3),
       supabase.from('health_events')
@@ -557,8 +779,6 @@ const animalDetail: RancherTool = {
     const healthRows = (health.data ?? []) as Array<{ withdrawal_clear_date: string | null; drug_name: string | null }>
     const inWithdrawal = healthRows.filter(h => h.withdrawal_clear_date && h.withdrawal_clear_date > ctx.today)
 
-    const o = owner.data as { name: string | null; company_name: string | null; owner_name: string | null } | null
-
     return {
       tag: animal.tag_number,
       name: animal.name || null,
@@ -566,7 +786,12 @@ const animalDetail: RancherTool = {
       breed: animal.breed,
       dob: animal.dob,
       status: animal.status,
-      owner: o ? ownerLabel(o) : 'the home ranch',
+      // NULL owner_id means the ranch owns her, which is a real answer and gets
+      // the real name -- not a blank and not "the home ranch", which reads like
+      // a place rather than an owner.
+      owner: animal.owner_id
+        ? (labels.byId.get(animal.owner_id as string) ?? 'unknown owner')
+        : labels.ranch,
       tag_color: animal.ear_tag_color,
       on_cull_list: Boolean(animal.cull_flagged_at),
       cull_reason: animal.cull_reason || null,
@@ -977,6 +1202,7 @@ const herdStatus: RancherTool = {
 
     let ownerId: string | null = null
     let ownerName = ''
+    let ownerIsRanch = false
     if (str(input.owner)) {
       const { match, candidates } = await matchOwner(supabase, str(input.owner))
       if (!match) {
@@ -986,6 +1212,7 @@ const herdStatus: RancherTool = {
       }
       ownerId = match.id
       ownerName = ownerLabel(match)
+      ownerIsRanch = ownedByRanch(match)
     }
 
     let q = supabase
@@ -995,7 +1222,9 @@ const herdStatus: RancherTool = {
       .order('tag_number')
       .limit(500)
 
-    if (ownerId) q = q.eq('owner_id', ownerId)
+    // The ranch's own animals carry owner_id NULL. See ownedByRanch.
+    if (ownerId && ownerIsRanch) q = q.or(`owner_id.is.null,owner_id.eq.${ownerId}`)
+    else if (ownerId)            q = q.eq('owner_id', ownerId)
 
     const wantedSex = asAnimalSex(str(input.sex).toLowerCase())
     if (wantedSex) q = q.eq('sex', wantedSex)
@@ -1011,13 +1240,13 @@ const herdStatus: RancherTool = {
 
     const ids = animals.map(a => a.id as string)
 
-    const [{ data: eventRows }, { data: ownerRows }] = await Promise.all([
+    const [{ data: eventRows }, labels] = await Promise.all([
       supabase
         .from('reproduction_events')
         .select('animal_id, event_date, event_type, preg_check_result, expected_calving_date, sire_name_text')
         .in('animal_id', ids)
         .order('event_date', { ascending: false }),
-      supabase.from('grazing_owners').select('id, name, company_name, owner_name'),
+      ownerLabels(supabase),
     ])
 
     const events = (eventRows ?? []) as Array<{
@@ -1025,10 +1254,6 @@ const herdStatus: RancherTool = {
       preg_check_result: string | null; expected_calving_date: string | null; sire_name_text: string | null
     }>
 
-    const ownersById = new Map(
-      ((ownerRows ?? []) as Array<{ id: string; name: string | null; company_name: string | null; owner_name: string | null }>)
-        .map(o => [o.id, ownerLabel(o)]),
-    )
 
     // Events arrive newest first, so the first of each kind per animal is the
     // latest one.
@@ -1051,7 +1276,7 @@ const herdStatus: RancherTool = {
         tag_color: a.ear_tag_color,
         name:      a.name || null,
         sex:       a.sex,
-        owner:     a.owner_id ? (ownersById.get(a.owner_id as string) ?? 'unknown owner') : 'the home ranch',
+        owner:     a.owner_id ? (labels.byId.get(a.owner_id as string) ?? 'unknown owner') : labels.ranch,
         last_preg_check:        check ? { on: check.event_date, result: check.preg_check_result } : null,
         last_bred:              bred  ? { on: bred.event_date, sire: bred.sire_name_text } : null,
         // Taken from whichever event carries one; a check can supersede the
@@ -1192,6 +1417,7 @@ const listExpenses: RancherTool = {
 
     let ownerId: string | null = null
     let ownerName = ''
+    let ownerIsRanch = false
     if (str(input.owner)) {
       const { match, candidates } = await matchOwner(supabase, str(input.owner))
       if (!match) {
@@ -1201,12 +1427,17 @@ const listExpenses: RancherTool = {
       }
       ownerId = match.id
       ownerName = ownerLabel(match)
+      ownerIsRanch = ownedByRanch(match)
     }
 
     let q = supabase
       .from('lease_expenses')
+      // animal_id and the animal's owner, because an animal_specific row often
+      // carries no owner_id of its own -- it bills whoever owns the animal, and
+      // showing that as a blank made eight vet bills look unassigned.
       .select('id, expense_date, total_amount, category_name, description, vendor, ' +
-              'expense_type, owner_id, grazing_owners(name, company_name, owner_name)')
+              'expense_type, owner_id, animal_id, grazing_owners(name, company_name, owner_name), ' +
+              'animals(tag_number, ear_tag_color, owner_id)')
       .gte('expense_date', range.start)
       .lte('expense_date', range.end)
       .order('expense_date', { ascending: false })
@@ -1214,44 +1445,84 @@ const listExpenses: RancherTool = {
 
     if (str(input.category)) q = q.ilike('category_name', `%${str(input.category)}%`)
     if (str(input.vendor))   q = q.ilike('vendor', `%${str(input.vendor)}%`)
-    if (ownerId)             q = q.eq('owner_id', ownerId)
-
+    // An owner filter is applied after the fetch, because an expense can reach
+    // an owner through its animal rather than its own owner_id -- see billedTo.
     const { data, error } = await q
     if (error) return { error: error.message }
 
     const rows = (data ?? []) as unknown as Array<{
       id: string; expense_date: string | null; total_amount: number
       category_name: string | null; description: string | null; vendor: string | null
-      expense_type: string | null; owner_id: string | null
+      expense_type: string | null; owner_id: string | null; animal_id: string | null
       grazing_owners: { name: string | null; company_name: string | null; owner_name: string | null } | null
+      animals: { tag_number: string | null; ear_tag_color: string | null; owner_id: string | null } | null
     }>
+
+    const labels = await ownerLabels(supabase)
+
+    /**
+     * Who this expense lands on, by the same precedence the allocator uses:
+     * the row's own owner, then the animal's owner, then the ranch. A shared
+     * row belongs to no one owner and says so.
+     */
+    const billedTo = (r: typeof rows[number]): { label: string; ownerId: string | null } => {
+      if (r.grazing_owners) {
+        return {
+          label: r.grazing_owners.company_name || r.grazing_owners.owner_name || r.grazing_owners.name || 'Unnamed owner',
+          ownerId: r.owner_id,
+        }
+      }
+      if (r.expense_type === 'shared') return { label: 'split across the herd', ownerId: null }
+      if (r.animal_id) {
+        const viaAnimal = r.animals?.owner_id ?? null
+        return {
+          label: viaAnimal ? (labels.byId.get(viaAnimal) ?? 'unknown owner') : labels.ranch,
+          ownerId: viaAnimal,
+        }
+      }
+      return { label: 'nobody — no owner set', ownerId: null }
+    }
+
+    const scoped = ownerId
+      ? rows.filter(r => {
+          const to = billedTo(r)
+          return to.ownerId === ownerId || (ownerIsRanch && to.ownerId === null && to.label === labels.ranch)
+        })
+      : rows
 
     // An owner_specific expense with nobody on it is money that lands in no
     // column at all, so it is worth naming rather than showing as a blank.
-    const orphaned = rows.filter(r => r.expense_type === 'owner_specific' && !r.owner_id)
+    const orphaned = scoped.filter(r => r.expense_type === 'owner_specific' && !r.owner_id)
 
     return {
       period: range.label,
       owner: ownerName || undefined,
-      count: rows.length,
-      total: money(rows.reduce((s, r) => s + (Number(r.total_amount) || 0), 0)),
-      expenses: rows.map(r => ({
+      count: scoped.length,
+      total: money(scoped.reduce((s, r) => s + (Number(r.total_amount) || 0), 0)),
+      expenses: scoped.map(r => ({
         id: r.id,
         date: r.expense_date,
         amount: money(Number(r.total_amount) || 0),
-        category: r.category_name,
+        category: r.category_name || 'uncategorised — it will show that way on the bill',
         description: r.description,
         vendor: r.vendor,
-        billed_to: r.grazing_owners
-          ? (r.grazing_owners.company_name || r.grazing_owners.owner_name || r.grazing_owners.name)
-          : (r.expense_type === 'shared' ? 'split across the herd' : null),
+        animal: r.animals?.tag_number
+          ? `#${r.animals.tag_number}${r.animals.ear_tag_color ? ` ${r.animals.ear_tag_color}` : ''}`
+          : null,
+        billed_to: billedTo(r).label,
       })),
       needs_an_owner: orphaned.length
         ? `${orphaned.length} of these bill one owner but have none set, so they are on nobody's bill: ` +
           orphaned.map(r => `${r.description} (${money(Number(r.total_amount) || 0)})`).join(', ') +
           '. propose_update_expense can set the owner.'
         : undefined,
-      note: rows.length === 0 ? `Nothing recorded in ${range.label}.` : undefined,
+      note: scoped.length === 0
+        ? ownerName
+          ? `Nothing in ${range.label} is billed to ${ownerName}.`
+          : `Nothing recorded in ${range.label}.`
+        : undefined,
+      // Counted on the fetch, not the filtered list: an owner filter applied
+      // after the fetch can only ever see the 200 rows that came back.
       truncated: rows.length === 200
         ? 'Only the 200 most recent are listed. Narrow the dates or the category for the rest.'
         : undefined,
