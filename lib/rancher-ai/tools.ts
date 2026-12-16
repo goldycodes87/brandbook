@@ -53,6 +53,7 @@ type DB = ReturnType<typeof createAdminClient>
 const str = (v: unknown) => (typeof v === 'string' ? v.trim() : '')
 const num = (v: unknown) => { const n = Number(v); return Number.isFinite(n) ? n : null }
 const money = (n: number) => `$${n.toFixed(2)}`
+const isDate = (v: unknown) => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v)
 
 /** Month name → 1-12, so "May" works as well as "2026-05". */
 const MONTHS = ['january','february','march','april','may','june',
@@ -298,7 +299,11 @@ const calvingSchedule: RancherTool = {
 
     const { data, error } = await supabase
       .from('reproduction_events')
-      .select('expected_calving_date, event_date, preg_check_result, breed_method, sire_name_text, animal_id, animals(tag_number, name, owner_id, status)')
+      // animals! names the foreign key. reproduction_events points at animals
+      // four times -- animal_id, sire_id, calf_id, donor_dam_id -- so a bare
+      // animals(...) is ambiguous and PostgREST refuses the whole query with
+      // PGRST201. The dam is the one being asked about here.
+      .select('expected_calving_date, event_date, preg_check_result, breed_method, sire_name_text, animal_id, animals!reproduction_events_animal_id_fkey(tag_number, name, owner_id, status)')
       .not('expected_calving_date', 'is', null)
       .gte('expected_calving_date', range.start)
       .lte('expected_calving_date', range.end)
@@ -388,6 +393,23 @@ const ownerBill: RancherTool = {
       }
     }
 
+    const mine = report.rows.filter(r => r.owner_id === match.id)
+
+    // Vendor is read here rather than threaded through buildAllocationReport,
+    // which the owner portal also renders -- the split arithmetic has no
+    // business knowing who sold the hay, and this keeps that file untouched.
+    const vendors = new Map<string, string | null>()
+    const ids = [...new Set(mine.map(r => r.expense_id))]
+    if (ids.length) {
+      const { data } = await supabase
+        .from('lease_expenses')
+        .select('id, vendor')
+        .in('id', ids)
+      for (const e of (data ?? []) as Array<{ id: string; vendor: string | null }>) {
+        vendors.set(e.id, e.vendor)
+      }
+    }
+
     return {
       owner:  ownerLabel(match),
       period: `Q${quarter} ${year}`,
@@ -396,11 +418,11 @@ const ownerBill: RancherTool = {
       paid:     money(summary.paid),
       total:    money(summary.total),
       // The model should be able to say WHAT the bill is made of, not just how big.
-      lines: report.rows
-        .filter(r => r.owner_id === match.id)
+      lines: mine
         .map(r => ({
           date: r.expense_date,
           what: r.description,
+          vendor: vendors.get(r.expense_id) ?? null,
           category: r.category_name,
           this_owners_share: money(r.amount),
           whole_expense: money(r.expense_total),
@@ -870,7 +892,6 @@ const breedingDates: RancherTool = {
       return { error: `${gestation} days is not a cattle gestation. Did you mean something near ${GESTATION_DAYS}?` }
     }
 
-    const isDate = (v: unknown) => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v)
     const shift = (date: string, days: number) => {
       const d = new Date(`${date}T00:00:00Z`)
       d.setUTCDate(d.getUTCDate() + days)
@@ -1121,6 +1142,92 @@ const expenseSummary: RancherTool = {
   },
 }
 
+/**
+ * The individual expenses, not the totals. expense_summary answers "how much on
+ * hay this year"; this answers "which ones", and is how anything gets corrected,
+ * since update_expense needs an id and there is no other way to learn one.
+ */
+const listExpenses: RancherTool = {
+  spec: {
+    name: 'list_expenses',
+    description:
+      'Every expense over a period, one row each, with its id. ' +
+      "Use for 'what did I buy in May', 'show me the fuel expenses', and whenever an expense has to be " +
+      'corrected — propose_update_expense needs the id from here. ' +
+      'For a total by category rather than a list, use expense_summary.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        start:    { type: 'string', description: 'First date to include, YYYY-MM-DD.' },
+        end:      { type: 'string', description: 'Last date to include, YYYY-MM-DD.' },
+        when:     { type: 'string', description: "Instead of start and end: 'Q3', 'May', '2026-05', 'last 30 days'." },
+        category: { type: 'string', description: 'Narrow to one category, matched loosely.' },
+        vendor:   { type: 'string', description: 'Narrow to one vendor, matched loosely.' },
+      },
+    },
+  },
+  async run(input, ctx) {
+    const supabase = createAdminClient()
+
+    const start = str(input.start)
+    const end   = str(input.end)
+    let range: { start: string; end: string; label: string } | null
+
+    if (start || end) {
+      // A half-open range is a typo often enough that guessing the other end
+      // would be the wrong kindness -- it would silently return a year.
+      if (!start || !end)       return { note: 'Give both start and end, or use `when` for a named period.' }
+      if (!isDate(start))       return { note: `"${start}" is not a date I can use. Use YYYY-MM-DD.` }
+      if (!isDate(end))         return { note: `"${end}" is not a date I can use. Use YYYY-MM-DD.` }
+      if (start > end)          return { note: `That range ends before it starts — ${start} to ${end}.` }
+      range = { start, end, label: `${start} to ${end}` }
+    } else if (str(input.when)) {
+      range = resolveRange(str(input.when), ctx.today)
+      if (!range) return { note: `I could not read "${str(input.when)}" as a time period.` }
+    } else {
+      const year = ctx.today.slice(0, 4)
+      range = { start: `${year}-01-01`, end: `${year}-12-31`, label: year }
+    }
+
+    let q = supabase
+      .from('lease_expenses')
+      .select('id, expense_date, total_amount, category_name, description, vendor')
+      .gte('expense_date', range.start)
+      .lte('expense_date', range.end)
+      .order('expense_date', { ascending: false })
+      .limit(200)
+
+    if (str(input.category)) q = q.ilike('category_name', `%${str(input.category)}%`)
+    if (str(input.vendor))   q = q.ilike('vendor', `%${str(input.vendor)}%`)
+
+    const { data, error } = await q
+    if (error) return { error: error.message }
+
+    const rows = (data ?? []) as Array<{
+      id: string; expense_date: string | null; total_amount: number
+      category_name: string | null; description: string | null; vendor: string | null
+    }>
+
+    return {
+      period: range.label,
+      count: rows.length,
+      total: money(rows.reduce((s, r) => s + (Number(r.total_amount) || 0), 0)),
+      expenses: rows.map(r => ({
+        id: r.id,
+        date: r.expense_date,
+        amount: money(Number(r.total_amount) || 0),
+        category: r.category_name,
+        description: r.description,
+        vendor: r.vendor,
+      })),
+      note: rows.length === 0 ? `Nothing recorded in ${range.label}.` : undefined,
+      truncated: rows.length === 200
+        ? 'Only the 200 most recent are listed. Narrow the dates or the category for the rest.'
+        : undefined,
+    }
+  },
+}
+
 const listReminders: RancherTool = {
   spec: {
     name: 'list_reminders',
@@ -1281,6 +1388,7 @@ export const RANCHER_TOOLS: RancherTool[] = [
   compareAcrossBreed,
   tankStatus,
   expenseSummary,
+  listExpenses,
   listReminders,
   searchSires,
   ...proposeTools,

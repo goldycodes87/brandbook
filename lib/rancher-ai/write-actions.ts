@@ -1577,6 +1577,208 @@ const createExpense: WriteAction = {
   },
 }
 
+/**
+ * Fields update_expense is allowed to change. `category` is the name the
+ * rancher says; it is resolved to category_id + category_name before writing.
+ */
+const EXPENSE_EDITABLE = {
+  vendor:       S('Who it was bought from. Pass an empty string to clear it.'),
+  expense_date: D('Move it to a different date.'),
+  total_amount: N('Correct the amount, in dollars.'),
+  category:     S('Expense category by name, e.g. "Hay / Forage".'),
+  description:  S('What it was for.'),
+}
+
+/** Amount and date are the two that move allocated money. */
+const REALLOCATING = new Set(['total_amount', 'expense_date'])
+
+/**
+ * Has this expense already been billed to somebody?
+ *
+ * Not a style question. The quarterly allocation is computed from the amount
+ * and the date, so changing either after an invoice has gone out leaves the
+ * invoice saying one thing and the expense saying another, and nothing
+ * recomputes the invoice. Vendor, description and category do not enter the
+ * split, so those stay editable for as long as the row exists -- which is the
+ * point, since "whose hay was that" is usually asked months later.
+ */
+async function billedAlready(
+  supabase: ReturnType<typeof createAdminClient>,
+  expenseId: string,
+): Promise<{ error: string } | { billed: boolean }> {
+  const { data, error } = await supabase
+    .from('expense_allocations')
+    .select('invoice_id')
+    .eq('expense_id', expenseId)
+    .not('invoice_id', 'is', null)
+    .limit(1)
+  if (error) return { error: error.message }
+  return { billed: (data ?? []).length > 0 }
+}
+
+const updateExpense: WriteAction = {
+  name: 'update_expense',
+  tier: 'operations',
+  description:
+    'Correct an expense already on the books — vendor, date, amount, category or description. ' +
+    "Use for 'that hay was from Rockin B, not Miller', 'the fuel one was 240 not 420'. " +
+    'Find the id with list_expenses first. Only pass the fields being changed.',
+  input: {
+    expense_id: S('The expense id, from list_expenses.'),
+    ...EXPENSE_EDITABLE,
+  },
+  required: ['expense_id'],
+
+  async prepare(input, _ctx) {
+    const raw_id = str(input.expense_id)
+    if (!isUuid(raw_id)) return { error: 'That is not an expense id I can use. Use list_expenses to find it.' }
+    // isUuid is a check, not a type predicate, so narrow it once here.
+    const id: string = raw_id as string
+
+    const supabase = createAdminClient()
+    const { data: row, error } = await supabase
+      .from('lease_expenses')
+      .select('id, description, total_amount, expense_date, vendor, category_name')
+      .eq('id', id)
+      .maybeSingle()
+    if (error) return { error: error.message }
+    if (!row) return { error: 'No expense with that id. Use list_expenses to find the right one.' }
+
+    const was = row as {
+      description: string | null; total_amount: number; expense_date: string | null
+      vendor: string | null; category_name: string | null
+    }
+
+    const changes: Record<string, unknown> = {}
+    for (const key of Object.keys(EXPENSE_EDITABLE)) {
+      if (!(key in input) || input[key] === undefined) continue
+      const raw = input[key]
+
+      if (key === 'total_amount') {
+        const amt = num(raw)
+        if (amt === null || amt <= 0) return { error: 'An expense needs an amount over zero.' }
+        changes.total_amount = amt
+      } else if (key === 'expense_date') {
+        if (!isDate(raw)) return { error: `"${raw}" is not a date I can use.` }
+        changes.expense_date = raw
+      } else if (key === 'category') {
+        const name = str(raw)
+        if (!name) return { error: 'Which category?' }
+        const { data } = await supabase.from('expense_categories')
+          .select('id, name').ilike('name', `%${name}%`).limit(2)
+        const cats = (data ?? []) as Array<{ id: string; name: string }>
+        if (cats.length === 0)     return { error: `No expense category matches "${name}".` }
+        if (cats.length > 1)       return { error: `"${name}" matches ${cats.map(c => c.name).join(' and ')}. Which?` }
+        changes.category_id   = cats[0].id
+        changes.category_name = cats[0].name
+      } else {
+        // vendor and description: an empty string clears the field.
+        changes[key] = typeof raw === 'string' ? (raw.trim() || null) : null
+      }
+    }
+
+    if (Object.keys(changes).length === 0) {
+      return { error: 'Nothing to change on that expense. What should be different?' }
+    }
+
+    const touchesMoney = Object.keys(changes).some(k => REALLOCATING.has(k))
+    if (touchesMoney) {
+      const billed = await billedAlready(supabase, id)
+      if ('error' in billed) return { error: billed.error }
+      if (billed.billed) {
+        return {
+          error:
+            'That expense is already on an invoice, so the amount and the date cannot be changed here — ' +
+            "the invoice would still say the old figure and nothing recomputes it. Vendor, description and " +
+            'category can still be corrected. Anything else has to be done in BrandBook.',
+        }
+      }
+    }
+
+    const shown: Record<string, [unknown, unknown]> = {
+      vendor:       [was.vendor, changes.vendor],
+      description:  [was.description, changes.description],
+      total_amount: [was.total_amount, changes.total_amount],
+      expense_date: [was.expense_date, changes.expense_date],
+      category:     [was.category_name, changes.category_name],
+    }
+    const described = Object.entries(shown)
+      .filter(([k]) => k === 'category' ? 'category_name' in changes : k in changes)
+      .map(([k, [before, after]]) => {
+        const fmt = (v: unknown) =>
+          v === null || v === undefined || v === '' ? '(none)'
+          : k === 'total_amount' ? money(Number(v) || 0)
+          : String(v)
+        return `${k.replace(/_/g, ' ')} ${fmt(before)} → ${fmt(after)}`
+      })
+      .join(', ')
+
+    return {
+      summary:
+        `Change "${was.description ?? 'expense'}" of ${money(Number(was.total_amount) || 0)}` +
+        `${was.expense_date ? ` on ${was.expense_date}` : ''} — ${described}` +
+        `${touchesMoney ? ' · this moves what owners are charged for the quarter' : ''}`,
+      payload: { expense_id: id, changes, touches_money: touchesMoney },
+    }
+  },
+
+  async execute(payload, ctx) {
+    const id = payload.expense_id
+    if (!isUuid(id)) return { error: 'That expense reference is not valid' }
+
+    const incoming = payload.changes
+    if (!incoming || typeof incoming !== 'object') return { error: 'Nothing to change' }
+
+    // Rebuilt from the allowlist rather than spread, so a key that was never an
+    // editable field cannot arrive here and be written. category_id and
+    // category_name are the resolved pair, not inputs.
+    const WRITABLE = new Set([...Object.keys(EXPENSE_EDITABLE), 'category_id', 'category_name'])
+    WRITABLE.delete('category')
+
+    const update: Update<'lease_expenses'> = {}
+    for (const [k, v] of Object.entries(incoming as Record<string, unknown>)) {
+      if (!WRITABLE.has(k)) return { error: `${k} is not a field I can change.` }
+      if (k === 'expense_date' && !isDate(v))  return { error: 'That date is not valid' }
+      if (k === 'total_amount') {
+        const amt = num(v)
+        if (amt === null || amt <= 0) return { error: 'An expense needs an amount over zero' }
+      }
+      if (k === 'category_id' && !isUuid(v)) return { error: 'That category is not valid' }
+      Object.assign(update, { [k]: v })
+    }
+
+    // Re-checked here, not trusted from prepare: an invoice can be drafted in
+    // the gap between reading the summary back and saying yes, and the whole
+    // point of the guard is that it holds at the moment of writing.
+    if (payload.touches_money || 'total_amount' in update || 'expense_date' in update) {
+      const billed = await billedAlready(createAdminClient(), id as string)
+      if ('error' in billed) return { error: billed.error }
+      if (billed.billed) {
+        return { error: 'That expense has been invoiced since this change was proposed. Its amount and date are fixed now.' }
+      }
+    }
+
+    // year and quarter are stored alongside the date and are what the quarterly
+    // report buckets on, so a date change that left them behind would file the
+    // money in the old quarter.
+    if (typeof update.expense_date === 'string') {
+      const when = update.expense_date
+      update.year    = Number(when.slice(0, 4)) % 100
+      update.quarter = Math.floor(Number(when.slice(5, 7)) / 3.01) + 1
+    }
+
+    const { data, error } = await db(ctx).from('lease_expenses')
+      .update(update).eq('id', id as string).select('id').single()
+    if (error) return { error: error.message }
+
+    return {
+      confirmation: 'Updated.',
+      table: 'lease_expenses',
+      rowId: (data as { id: string }).id,
+    }
+  },
+}
+
 // ─── Billing drafts ───────────────────────────────────────────────────────────
 //
 // These produce a DRAFT and stop. Nothing here sends an invoice, marks one
@@ -2169,7 +2371,7 @@ export const WRITE_ACTIONS: readonly WriteAction[] = [
   // The tank
   addStraws, recordTankService,
   // Day to day
-  createReminder, dismissReminder, createExpense,
+  createReminder, dismissReminder, createExpense, updateExpense,
   // Billing — drafts and reversals. Nothing here sends.
   draftQuarterlyInvoice, voidInvoice, deleteInvoice,
 ]

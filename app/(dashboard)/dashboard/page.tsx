@@ -111,13 +111,22 @@ async function fetchStatValue(supabase: any, key: string): Promise<number> {
         //
         // Joined and filtered here rather than counted in the database,
         // because that is the shape the calendar already uses against this
-        // table and it is known to work. A thirty-day window is a handful of
-        // rows; there is nothing to save by being cleverer.
-        const { data } = await supabase.from('reproduction_events')
-          .select('id, animals(status)')
+        // table. A thirty-day window is a handful of rows; there is nothing to
+        // save by being cleverer.
+        const { data, error } = await supabase.from('reproduction_events')
+          .select('id, animals!reproduction_events_animal_id_fkey(status)')
           .not('expected_calving_date', 'is', null)
           .gte('expected_calving_date', now)
           .lte('expected_calving_date', in30Days)
+
+        // The error was being dropped on the floor here, and a dropped error on
+        // a count reads as a confident zero -- the tile says nothing is calving
+        // when the truth is that the query failed. It still returns 0, because
+        // the tile has no failure state to render and giving it one is a UI
+        // change rather than a bug fix, but it is no longer invisible.
+        if (error) {
+          console.error('[dashboard] expected_calvings query failed:', error.message)
+        }
 
         // PostgREST models each to-one animals join as an array.
         const rows = (data ?? []) as unknown as Array<{ animals: { status: string | null } | null }>

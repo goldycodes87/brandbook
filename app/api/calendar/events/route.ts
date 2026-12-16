@@ -60,7 +60,9 @@ export async function GET(req: NextRequest) {
     // without anybody tidying up after her.
     supabase
       .from('reproduction_events')
-      .select('id, expected_calving_date, animal_id, animals(tag_number, name, status)')
+      // Hinted: reproduction_events has four foreign keys into animals, so a
+      // bare animals(...) is PGRST201 and takes the whole calendar with it.
+      .select('id, expected_calving_date, animal_id, animals!reproduction_events_animal_id_fkey(tag_number, name, status)')
       .not('expected_calving_date', 'is', null)
       .gte('expected_calving_date', start).lte('expected_calving_date', end),
 
