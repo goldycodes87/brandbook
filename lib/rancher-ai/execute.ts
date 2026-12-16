@@ -1,6 +1,9 @@
 import { createAdminClient } from '@/lib/supabase/admin'
 import { findWriteAction, type ActionContext } from '@/lib/rancher-ai/write-actions'
 
+/** Anything that is not one of these is not a uuid, whatever it claims. */
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
 /**
  * Where a proposal becomes a record.
  *
@@ -69,15 +72,34 @@ export async function executeProposal(opts: {
   // Failures are logged too. An action that was confirmed and then refused is
   // exactly the thing worth being able to look up later, and the old code only
   // recorded the ones that worked.
-  await createAdminClient().from('ai_writes').insert({
+  //
+  // auth_user_id is a uuid column. The connector has no signed-in user and
+  // passed '' for it, which Postgres rejects outright -- so every connector
+  // write landed with its audit row silently dropped, because the error below
+  // used to go unread. An absent user is null, not an empty string.
+  const auditUser = UUID.test(opts.authUserId ?? '') ? opts.authUserId : null
+
+  const { error: auditError } = await createAdminClient().from('ai_writes').insert({
     conversation_id: opts.conversationId,
-    auth_user_id: opts.authUserId,
+    auth_user_id: auditUser,
     action: opts.action,
     summary: result.ok ? result.confirmation : `FAILED — ${result.error}`,
     channel: opts.channel,
     table_name: result.ok ? result.table : null,
     row_id: result.ok ? result.rowId : null,
   })
+
+  // Read, not ignored. A write that happened with no record of it happening is
+  // worse than one that failed, and this went unnoticed precisely because the
+  // error was discarded. The write itself is not undone -- it is already in the
+  // records and pretending otherwise would be a second lie -- but it is said
+  // out loud where somebody is reading the logs.
+  if (auditError) {
+    console.error(
+      `[rancher-ai] WROTE BUT DID NOT LOG: ${opts.action} via ${opts.channel} ` +
+      `(${result.ok ? `${result.table}/${result.rowId}` : 'failed'}) — ${auditError.message}`,
+    )
+  }
 
   return result
 }
