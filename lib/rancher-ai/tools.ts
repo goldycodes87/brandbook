@@ -1163,6 +1163,7 @@ const listExpenses: RancherTool = {
         when:     { type: 'string', description: "Instead of start and end: 'Q3', 'May', '2026-05', 'last 30 days'." },
         category: { type: 'string', description: 'Narrow to one category, matched loosely.' },
         vendor:   { type: 'string', description: 'Narrow to one vendor, matched loosely.' },
+        owner:    { type: 'string', description: "Only expenses billed to one owner, e.g. 'Doug'." },
       },
     },
   },
@@ -1189,9 +1190,23 @@ const listExpenses: RancherTool = {
       range = { start: `${year}-01-01`, end: `${year}-12-31`, label: year }
     }
 
+    let ownerId: string | null = null
+    let ownerName = ''
+    if (str(input.owner)) {
+      const { match, candidates } = await matchOwner(supabase, str(input.owner))
+      if (!match) {
+        return candidates.length
+          ? { note: `More than one owner matches "${str(input.owner)}"`, candidates: candidates.map(ownerLabel) }
+          : { note: `No owner matches "${str(input.owner)}"` }
+      }
+      ownerId = match.id
+      ownerName = ownerLabel(match)
+    }
+
     let q = supabase
       .from('lease_expenses')
-      .select('id, expense_date, total_amount, category_name, description, vendor')
+      .select('id, expense_date, total_amount, category_name, description, vendor, ' +
+              'expense_type, owner_id, grazing_owners(name, company_name, owner_name)')
       .gte('expense_date', range.start)
       .lte('expense_date', range.end)
       .order('expense_date', { ascending: false })
@@ -1199,17 +1214,25 @@ const listExpenses: RancherTool = {
 
     if (str(input.category)) q = q.ilike('category_name', `%${str(input.category)}%`)
     if (str(input.vendor))   q = q.ilike('vendor', `%${str(input.vendor)}%`)
+    if (ownerId)             q = q.eq('owner_id', ownerId)
 
     const { data, error } = await q
     if (error) return { error: error.message }
 
-    const rows = (data ?? []) as Array<{
+    const rows = (data ?? []) as unknown as Array<{
       id: string; expense_date: string | null; total_amount: number
       category_name: string | null; description: string | null; vendor: string | null
+      expense_type: string | null; owner_id: string | null
+      grazing_owners: { name: string | null; company_name: string | null; owner_name: string | null } | null
     }>
+
+    // An owner_specific expense with nobody on it is money that lands in no
+    // column at all, so it is worth naming rather than showing as a blank.
+    const orphaned = rows.filter(r => r.expense_type === 'owner_specific' && !r.owner_id)
 
     return {
       period: range.label,
+      owner: ownerName || undefined,
       count: rows.length,
       total: money(rows.reduce((s, r) => s + (Number(r.total_amount) || 0), 0)),
       expenses: rows.map(r => ({
@@ -1219,7 +1242,15 @@ const listExpenses: RancherTool = {
         category: r.category_name,
         description: r.description,
         vendor: r.vendor,
+        billed_to: r.grazing_owners
+          ? (r.grazing_owners.company_name || r.grazing_owners.owner_name || r.grazing_owners.name)
+          : (r.expense_type === 'shared' ? 'split across the herd' : null),
       })),
+      needs_an_owner: orphaned.length
+        ? `${orphaned.length} of these bill one owner but have none set, so they are on nobody's bill: ` +
+          orphaned.map(r => `${r.description} (${money(Number(r.total_amount) || 0)})`).join(', ') +
+          '. propose_update_expense can set the owner.'
+        : undefined,
       note: rows.length === 0 ? `Nothing recorded in ${range.label}.` : undefined,
       truncated: rows.length === 200
         ? 'Only the 200 most recent are listed. Narrow the dates or the category for the rest.'

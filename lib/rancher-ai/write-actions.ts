@@ -187,6 +187,42 @@ const label = (a: { tag_number: string; name: string | null; ear_tag_color?: str
 /** Offered on every action that targets one animal, to tell duplicates apart. */
 const COLOR = S('Ear tag colour — e.g. "Yellow", "Green". Give it when two animals share a tag number.')
 
+/**
+ * An owner by any of the names the rancher might use for them.
+ *
+ * A grazing_owners row carries three: `name`, `company_name` and `owner_name`.
+ * Doug is "Doug Goldberg" in owner_name and "P&L Cattle, LLC" in company_name,
+ * and he is called both. Matching one field only would miss half of what gets
+ * said out loud.
+ */
+async function resolveOwner(term: string): Promise<
+  { error: string } | { id: string; name: string }
+> {
+  const norm = (s: string) => s.toLowerCase().replace(/\band\b/g, '&').replace(/[^a-z0-9&]/g, '')
+  const { data, error } = await createAdminClient()
+    .from('grazing_owners').select('id, name, company_name, owner_name')
+  if (error) return { error: error.message }
+
+  const owners = (data ?? []) as Array<{
+    id: string; name: string | null; company_name: string | null; owner_name: string | null
+  }>
+  const shown = (o: typeof owners[number]) => o.company_name || o.owner_name || o.name || ''
+  const t = norm(term)
+  if (!t) return { error: 'Which owner?' }
+
+  const exact = owners.filter(o =>
+    [o.company_name, o.owner_name, o.name].filter(Boolean).some(f => norm(String(f)) === t))
+  const loose = owners.filter(o =>
+    [o.company_name, o.owner_name, o.name].filter(Boolean).some(f => norm(String(f)).includes(t)))
+  const hits = exact.length ? exact : loose
+
+  if (hits.length === 0) return { error: `No owner matching "${term}".` }
+  if (hits.length > 1) {
+    return { error: `"${term}" matches more than one: ${hits.map(shown).join(', ')}. Which?` }
+  }
+  return { id: hits[0].id, name: shown(hits[0]) }
+}
+
 /** Re-read the drug from the library at write time — see create_treatment. */
 async function drugWithdrawal(brand: string) {
   const supabase = createAdminClient()
@@ -1497,6 +1533,7 @@ const createExpense: WriteAction = {
     expense_date: D('Date. Defaults to today.'),
     vendor:       S('Who it was bought from. Optional.'),
     category:     S('Expense category by name, e.g. "Hay / Forage". Optional.'),
+    owner:        S('Put the whole cost on one owner\'s bill, e.g. "Doug" or "P&L Cattle". Optional.'),
     tag:          S('Attach to one animal by tag, making it that owner\'s cost alone. Optional.'),
   },
   required: ['description', 'total_amount'],
@@ -1532,14 +1569,55 @@ const createExpense: WriteAction = {
       animalLabel = label(found.animal)
     }
 
+    let ownerId: string | null = null
+    let ownerName: string | null = null
+    if (str(input.owner)) {
+      const found = await resolveOwner(str(input.owner) ?? '')
+      if ('error' in found) return { error: found.error }
+      ownerId = found.id
+      ownerName = found.name
+    }
+
+    // Who ends up paying is decided by the CATEGORY first, not by this row:
+    // resolveExpenseKind() reads expense_categories.expense_type and only falls
+    // back to the row's own. "Semen Straws" and "Preg Check" are owner_specific,
+    // "Vet Bill" is animal_specific, "Hay / Forage" is shared. So an owner or a
+    // tag that the category will not honour is worth saying out loud here
+    // rather than letting the money quietly land somewhere else.
+    const catType = categoryId
+      ? ((await createAdminClient().from('expense_categories')
+          .select('expense_type').eq('id', categoryId).maybeSingle()).data as
+          { expense_type: string | null } | null)?.expense_type ?? null
+      : null
+
+    if (catType === 'owner_specific' && !ownerId) {
+      return {
+        error: `"${categoryName}" bills one owner, so it needs to know which. ` +
+               `Whose is it? ${animalLabel ? `${animalLabel}'s owner, or somebody else?` : ''}`,
+      }
+    }
+    if (catType === 'shared' && ownerId) {
+      return {
+        error: `"${categoryName}" is split across the herd, so it cannot go on ` +
+               `${ownerName} alone. Either drop the owner or use a category that bills one owner.`,
+      }
+    }
+    if (catType === 'animal_specific' && !animalId) {
+      return { error: `"${categoryName}" attaches to an animal. Which one?` }
+    }
+
+    const whoPays =
+      catType === 'owner_specific' ? ` · all of it on ${ownerName}`
+      : animalLabel ? ` · ${animalLabel} only`
+      : ' · split across the herd'
+
     return {
       summary: `${description} — ${money(amount)} on ${when}` +
-               `${str(input.vendor) ? ` from ${str(input.vendor)}` : ''}` +
-               `${animalLabel ? ` · ${animalLabel} only` : ' · split across the herd'}`,
+               `${str(input.vendor) ? ` from ${str(input.vendor)}` : ''}${whoPays}`,
       payload: {
         description, total_amount: amount, expense_date: when,
         vendor: str(input.vendor), category_id: categoryId, category_name: categoryName,
-        animal_id: animalId,
+        animal_id: animalId, owner_id: ownerId, expense_kind: catType,
       },
     }
   },
@@ -1552,8 +1630,16 @@ const createExpense: WriteAction = {
     if (!isDate(payload.expense_date))  return { error: 'An expense needs a real date' }
     if (payload.category_id != null && !isUuid(payload.category_id)) return { error: 'That category is not valid' }
     if (payload.animal_id   != null && !isUuid(payload.animal_id))   return { error: 'That animal reference is not valid' }
+    if (payload.owner_id    != null && !isUuid(payload.owner_id))    return { error: 'That owner reference is not valid' }
 
     const when = payload.expense_date as string
+    // expense_type on the row is the fallback the category overrides, so it is
+    // set to match what the category already says. Writing 'shared' under an
+    // owner_specific category would be a contradiction sitting in the table
+    // waiting for somebody to read the wrong one.
+    const kind = str(payload.expense_kind)
+      ?? (payload.owner_id ? 'owner_specific' : payload.animal_id ? 'animal_specific' : 'shared')
+
     const { data, error } = await db(ctx).from('lease_expenses').insert({
       description,
       total_amount: amount,
@@ -1564,7 +1650,8 @@ const createExpense: WriteAction = {
       category_name: str(payload.category_name) ?? 'Uncategorised',
       vendor:        str(payload.vendor),
       animal_id:     (payload.animal_id as string) ?? null,
-      expense_type:  payload.animal_id ? 'animal_specific' : 'shared',
+      owner_id:      (payload.owner_id as string) ?? null,
+      expense_type:  kind,
     }).select('id').single()
 
     if (error) return { error: error.message }
@@ -1587,10 +1674,15 @@ const EXPENSE_EDITABLE = {
   total_amount: N('Correct the amount, in dollars.'),
   category:     S('Expense category by name, e.g. "Hay / Forage".'),
   description:  S('What it was for.'),
+  owner:        S('Whose bill it belongs on, e.g. "Doug". Only for a category that bills one owner.'),
 }
 
-/** Amount and date are the two that move allocated money. */
-const REALLOCATING = new Set(['total_amount', 'expense_date'])
+/**
+ * The fields that move allocated money. Amount and date change what a quarter
+ * adds up to; owner changes whose quarter it is, which is the same problem
+ * pointed at a different person.
+ */
+const REALLOCATING = new Set(['total_amount', 'expense_date', 'owner_id'])
 
 /**
  * Has this expense already been billed to somebody?
@@ -1638,18 +1730,28 @@ const updateExpense: WriteAction = {
     const supabase = createAdminClient()
     const { data: row, error } = await supabase
       .from('lease_expenses')
-      .select('id, description, total_amount, expense_date, vendor, category_name')
+      .select('id, description, total_amount, expense_date, vendor, category_name, ' +
+              'category_id, owner_id, grazing_owners(name, company_name, owner_name)')
       .eq('id', id)
       .maybeSingle()
     if (error) return { error: error.message }
     if (!row) return { error: 'No expense with that id. Use list_expenses to find the right one.' }
 
-    const was = row as {
+    const r = row as unknown as {
       description: string | null; total_amount: number; expense_date: string | null
-      vendor: string | null; category_name: string | null
+      vendor: string | null; category_name: string | null; category_id: string | null
+      owner_id: string | null
+      grazing_owners: { name: string | null; company_name: string | null; owner_name: string | null } | null
+    }
+    const was = {
+      ...r,
+      owner_name: r.grazing_owners
+        ? (r.grazing_owners.company_name || r.grazing_owners.owner_name || r.grazing_owners.name)
+        : null,
     }
 
     const changes: Record<string, unknown> = {}
+    let ownerShown: string | null = null
     for (const key of Object.keys(EXPENSE_EDITABLE)) {
       if (!(key in input) || input[key] === undefined) continue
       const raw = input[key]
@@ -1671,6 +1773,17 @@ const updateExpense: WriteAction = {
         if (cats.length > 1)       return { error: `"${name}" matches ${cats.map(c => c.name).join(' and ')}. Which?` }
         changes.category_id   = cats[0].id
         changes.category_name = cats[0].name
+      } else if (key === 'owner') {
+        const name = str(raw)
+        if (!name) {
+          changes.owner_id = null
+          ownerShown = '(none)'
+        } else {
+          const found = await resolveOwner(name)
+          if ('error' in found) return { error: found.error }
+          changes.owner_id = found.id
+          ownerShown = found.name
+        }
       } else {
         // vendor and description: an empty string clears the field.
         changes[key] = typeof raw === 'string' ? (raw.trim() || null) : null
@@ -1679,6 +1792,29 @@ const updateExpense: WriteAction = {
 
     if (Object.keys(changes).length === 0) {
       return { error: 'Nothing to change on that expense. What should be different?' }
+    }
+
+    // Same rule as create_expense: the category decides who pays, so an owner
+    // the category will not honour is refused rather than written and ignored.
+    const effectiveCategoryId = ('category_id' in changes
+      ? changes.category_id : was.category_id) as string | null
+    const catType = effectiveCategoryId
+      ? ((await supabase.from('expense_categories')
+          .select('expense_type').eq('id', effectiveCategoryId).maybeSingle()).data as
+          { expense_type: string | null } | null)?.expense_type ?? null
+      : null
+
+    if ('owner_id' in changes && changes.owner_id && catType === 'shared') {
+      return {
+        error: `That expense is in "${was.category_name}", which is split across the herd, ` +
+               `so it cannot go on ${ownerShown} alone. Change the category first if that is what he means.`,
+      }
+    }
+    if ('owner_id' in changes && !changes.owner_id && catType === 'owner_specific') {
+      return {
+        error: `"${was.category_name}" bills one owner, so it cannot be left without one. ` +
+               `Who should it be on instead?`,
+      }
     }
 
     const touchesMoney = Object.keys(changes).some(k => REALLOCATING.has(k))
@@ -1701,9 +1837,13 @@ const updateExpense: WriteAction = {
       total_amount: [was.total_amount, changes.total_amount],
       expense_date: [was.expense_date, changes.expense_date],
       category:     [was.category_name, changes.category_name],
+      owner:        [was.owner_name, ownerShown],
     }
     const described = Object.entries(shown)
-      .filter(([k]) => k === 'category' ? 'category_name' in changes : k in changes)
+      .filter(([k]) =>
+        k === 'category' ? 'category_name' in changes
+        : k === 'owner'  ? 'owner_id' in changes
+        : k in changes)
       .map(([k, [before, after]]) => {
         const fmt = (v: unknown) =>
           v === null || v === undefined || v === '' ? '(none)'
@@ -1732,8 +1872,10 @@ const updateExpense: WriteAction = {
     // Rebuilt from the allowlist rather than spread, so a key that was never an
     // editable field cannot arrive here and be written. category_id and
     // category_name are the resolved pair, not inputs.
-    const WRITABLE = new Set([...Object.keys(EXPENSE_EDITABLE), 'category_id', 'category_name'])
+    const WRITABLE = new Set([...Object.keys(EXPENSE_EDITABLE),
+                              'category_id', 'category_name', 'owner_id'])
     WRITABLE.delete('category')
+    WRITABLE.delete('owner')
 
     const update: Update<'lease_expenses'> = {}
     for (const [k, v] of Object.entries(incoming as Record<string, unknown>)) {
@@ -1744,6 +1886,7 @@ const updateExpense: WriteAction = {
         if (amt === null || amt <= 0) return { error: 'An expense needs an amount over zero' }
       }
       if (k === 'category_id' && !isUuid(v)) return { error: 'That category is not valid' }
+      if (k === 'owner_id' && v !== null && !isUuid(v)) return { error: 'That owner reference is not valid' }
       Object.assign(update, { [k]: v })
     }
 
@@ -1775,6 +1918,266 @@ const updateExpense: WriteAction = {
       confirmation: 'Updated.',
       table: 'lease_expenses',
       rowId: (data as { id: string }).id,
+    }
+  },
+}
+
+const createLease: WriteAction = {
+  name: 'create_lease',
+  tier: 'operations',
+  description:
+    'Add a new lease — a piece of ground cattle stand on. ' +
+    "Use for 'add a lease on the Henderson place, 240 acres, 40 a head'. " +
+    'A lease is the ground and its landowner; it is not an owner of cattle.',
+  input: {
+    property_name:   S('What the place is called, e.g. "Henderson Lease".'),
+    landowner_name:  S('Who owns the ground. Optional.'),
+    landowner_email: S('Their email. Optional.'),
+    landowner_phone: S('Their phone. Optional.'),
+    acreage:         N('Acres. Optional.'),
+    start_date:      D('When the lease starts. Optional.'),
+    end_date:        D('When it ends. Optional.'),
+    rate_per_head:   N('Dollars per head. Optional.'),
+    rate_per_acre:   N('Dollars per acre. Optional.'),
+    county:          S('County. Optional.'),
+    state:           S('State, two letters. Optional.'),
+    notes:           S('Anything else. Optional.'),
+  },
+  required: ['property_name'],
+
+  async prepare(input, _ctx) {
+    const name = str(input.property_name)
+    if (!name) return { error: 'What is the place called?' }
+
+    const supabase = createAdminClient()
+    const { data: existing } = await supabase
+      .from('leases').select('id, property_name')
+    const clash = ((existing ?? []) as Array<{ id: string; property_name: string }>)
+      .find(l => (l.property_name || '').trim().toLowerCase() === name.toLowerCase())
+    if (clash) {
+      return { error: `There is already a lease called "${clash.property_name}".` }
+    }
+
+    const dates: Record<string, string> = {}
+    for (const k of ['start_date', 'end_date'] as const) {
+      if (input[k] == null) continue
+      if (!isDate(input[k])) return { error: `"${input[k]}" is not a date I can use for ${k.replace('_', ' ')}.` }
+      dates[k] = input[k] as string
+    }
+    if (dates.start_date && dates.end_date && dates.end_date < dates.start_date) {
+      return { error: `That lease ends before it starts — ${dates.start_date} to ${dates.end_date}.` }
+    }
+
+    const nums: Record<string, number> = {}
+    for (const k of ['acreage', 'rate_per_head', 'rate_per_acre'] as const) {
+      if (input[k] == null) continue
+      const v = num(input[k])
+      if (v === null || v < 0) return { error: `"${input[k]}" is not a number I can use for ${k.replace(/_/g, ' ')}.` }
+      nums[k] = v
+    }
+
+    const state = str(input.state)
+    if (state && state.length !== 2) {
+      return { error: `"${state}" is not a two-letter state.` }
+    }
+
+    const bits = [
+      nums.acreage ? `${nums.acreage} acres` : null,
+      str(input.landowner_name) ? `landowner ${str(input.landowner_name)}` : null,
+      nums.rate_per_head ? `${money(nums.rate_per_head)} a head` : null,
+      nums.rate_per_acre ? `${money(nums.rate_per_acre)} an acre` : null,
+      dates.start_date ? `from ${dates.start_date}` : null,
+      dates.end_date ? `to ${dates.end_date}` : null,
+    ].filter(Boolean)
+
+    return {
+      summary: `New lease "${name}"${bits.length ? ` — ${bits.join(', ')}` : ''}. ` +
+               'No cattle are put on it; that is record_grazing.',
+      payload: {
+        property_name: name,
+        landowner_name:  str(input.landowner_name),
+        landowner_email: str(input.landowner_email),
+        landowner_phone: str(input.landowner_phone),
+        county: str(input.county), state: state ? state.toUpperCase() : null,
+        notes: str(input.notes),
+        ...dates, ...nums,
+      },
+    }
+  },
+
+  async execute(payload, ctx) {
+    const name = str(payload.property_name)
+    if (!name) return { error: 'A lease needs a name' }
+    for (const k of ['start_date', 'end_date'] as const) {
+      if (payload[k] != null && !isDate(payload[k])) return { error: `That ${k.replace('_', ' ')} is not valid` }
+    }
+
+    const { data, error } = await db(ctx).from('leases').insert({
+      property_name:   name,
+      landowner_name:  str(payload.landowner_name),
+      landowner_email: str(payload.landowner_email),
+      landowner_phone: str(payload.landowner_phone),
+      acreage:         num(payload.acreage),
+      start_date:      (payload.start_date as string) ?? null,
+      end_date:        (payload.end_date as string) ?? null,
+      rate_per_head:   num(payload.rate_per_head),
+      rate_per_acre:   num(payload.rate_per_acre),
+      county:          str(payload.county),
+      state:           str(payload.state),
+      notes:           str(payload.notes),
+      status:          'active',
+    }).select('id').single()
+
+    if (error) return { error: error.message }
+    return {
+      confirmation: `"${name}" added. Nothing is grazing it yet.`,
+      table: 'leases',
+      rowId: (data as { id: string }).id,
+    }
+  },
+}
+
+const endGrazing: WriteAction = {
+  name: 'end_grazing',
+  tier: 'operations',
+  description:
+    'Take cattle off a lease — the other half of record_grazing. ' +
+    "Use for 'Doug's nine came off Samelson yesterday', 'pull #42 off the home place'. " +
+    'Closes the assignment with an end date rather than deleting it, so the quarter it ' +
+    'already earned stays on the bill.',
+  input: {
+    tags:     S('Tag numbers, comma separated. Or omit and give owner to take all of theirs off.'),
+    lease:    S('Which lease they are coming off.'),
+    end_date: D('The day they came off. Defaults to today.'),
+    owner:    S('Take every one of this owner\'s animals off that lease. Optional.'),
+  },
+  required: ['lease'],
+
+  async prepare(input, ctx) {
+    const supabase = createAdminClient()
+
+    const leaseTerm = str(input.lease)
+    if (!leaseTerm) return { error: 'Which lease?' }
+    const { data: leaseRows } = await supabase.from('leases').select('id, property_name')
+    const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '')
+    const leases = (leaseRows ?? []) as Array<{ id: string; property_name: string }>
+    const hits = leases.filter(l => norm(l.property_name || '').includes(norm(leaseTerm)))
+    if (hits.length === 0) return { error: `No lease matching "${leaseTerm}".` }
+    if (hits.length > 1) {
+      return { error: `"${leaseTerm}" matches more than one: ${hits.map(l => l.property_name).join(', ')}. Which?` }
+    }
+    const lease = hits[0]
+
+    const when = input.end_date == null ? ctx.today : input.end_date
+    if (!isDate(when)) return { error: `"${input.end_date}" is not a date I can use.` }
+
+    let ownerId: string | null = null
+    let ownerName: string | null = null
+    if (str(input.owner)) {
+      const found = await resolveOwner(str(input.owner) ?? '')
+      if ('error' in found) return { error: found.error }
+      ownerId = found.id
+      ownerName = found.name
+    }
+
+    const tags = (str(input.tags) ?? '').split(',').map(s => s.trim()).filter(Boolean)
+    if (!tags.length && !ownerId) {
+      return { error: 'Which cattle? Give the tags, or an owner to take all of theirs off.' }
+    }
+
+    // Only open assignments on this lease. One already closed is not reopened
+    // and not closed twice -- a second end date would rewrite a quarter that
+    // has already been billed.
+    let q = supabase
+      .from('grazing_assignments')
+      .select('id, animal_id, start_date, owner_id, animals(tag_number, name, ear_tag_color, owner_id)')
+      .eq('lease_id', lease.id)
+      .is('end_date', null)
+    if (ownerId) q = q.eq('owner_id', ownerId)
+
+    const { data: openRows, error } = await q
+    if (error) return { error: error.message }
+
+    type Row = {
+      id: string; animal_id: string; start_date: string | null; owner_id: string | null
+      animals: { tag_number: string; name: string | null; ear_tag_color: string | null; owner_id: string | null } | null
+    }
+    let open = (openRows ?? []) as unknown as Row[]
+
+    if (tags.length) {
+      const wanted = new Set(tags.map(t => t.replace(/^#/, '').toLowerCase()))
+      const matched = open.filter(r => wanted.has((r.animals?.tag_number ?? '').toLowerCase()))
+      const foundTags = new Set(matched.map(r => (r.animals?.tag_number ?? '').toLowerCase()))
+      const missing = [...wanted].filter(t => !foundTags.has(t))
+      if (missing.length) {
+        return {
+          error: `Not on ${lease.property_name} right now: ${missing.map(t => `#${t}`).join(', ')}. ` +
+                 `Either they already came off or they were never put on.`,
+        }
+      }
+      open = matched
+    }
+
+    if (open.length === 0) {
+      return {
+        error: ownerName
+          ? `${ownerName} has nothing on ${lease.property_name} right now.`
+          : `Nothing is on ${lease.property_name} right now.`,
+      }
+    }
+
+    const tooEarly = open.filter(r => r.start_date && r.start_date > (when as string))
+    if (tooEarly.length) {
+      return {
+        error: `${tooEarly.map(r => `#${r.animals?.tag_number}`).join(', ')} went on after ${when}. ` +
+               'A lease cannot end before it started.',
+      }
+    }
+
+    const shownTags = open.map(r =>
+      `#${r.animals?.tag_number}${r.animals?.ear_tag_color ? ` ${r.animals.ear_tag_color}` : ''}`)
+
+    return {
+      summary:
+        `Take ${open.length} head off ${lease.property_name} on ${when}` +
+        `${ownerName ? ` (${ownerName}'s)` : ''} — ${shownTags.join(', ')}. ` +
+        'What they have already grazed stays on the bill.',
+      payload: {
+        assignment_ids: open.map(r => r.id),
+        end_date: when,
+        lease_name: lease.property_name,
+        head: open.length,
+      },
+    }
+  },
+
+  async execute(payload, ctx) {
+    const ids = payload.assignment_ids
+    if (!Array.isArray(ids) || ids.length === 0) return { error: 'Nothing to take off' }
+    if (!ids.every(isUuid)) return { error: 'One of those assignment references is not valid' }
+    if (!isDate(payload.end_date)) return { error: 'That end date is not valid' }
+
+    // Re-filtered on end_date null, so an assignment closed between proposing
+    // and confirming is left exactly as it was rather than being re-dated.
+    const { data, error } = await db(ctx).from('grazing_assignments')
+      .update({ end_date: payload.end_date as string })
+      .in('id', ids as string[])
+      .is('end_date', null)
+      .select('id')
+
+    if (error) return { error: error.message }
+    const closed = (data ?? []) as Array<{ id: string }>
+    if (closed.length === 0) {
+      return { error: 'Those had already come off before this was confirmed. Nothing changed.' }
+    }
+
+    const skipped = ids.length - closed.length
+    return {
+      confirmation:
+        `${closed.length} head off ${str(payload.lease_name) ?? 'the lease'} on ${payload.end_date}.` +
+        (skipped ? ` ${skipped} had already come off and were left alone.` : ''),
+      table: 'grazing_assignments',
+      rowId: closed[0].id,
     }
   },
 }
@@ -2367,7 +2770,7 @@ export const WRITE_ACTIONS: readonly WriteAction[] = [
   // Reproduction
   recordBreeding, recordPregCheck, recordPregChecks, recordCalving, recordWeaning,
   // Grazing — what the quarterly bill is built from
-  recordGrazing,
+  recordGrazing, endGrazing, createLease,
   // The tank
   addStraws, recordTankService,
   // Day to day
