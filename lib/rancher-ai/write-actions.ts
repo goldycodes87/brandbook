@@ -628,8 +628,11 @@ const sellAnimal: WriteAction = {
 
     const price = num(input.sale_price)
     return {
+      // The no-price case is said out loud, because a sale with no price is a
+      // sale whose money never reaches the P&L and nothing later asks for it.
       summary: `Sell ${label(a)} on ${when}` +
-               `${price ? ` for ${money(price)}` : ''}${str(input.buyer) ? ` to ${str(input.buyer)}` : ''}`,
+               `${price ? ` for ${money(price)}` : ''}${str(input.buyer) ? ` to ${str(input.buyer)}` : ''}` +
+               (price ? '' : ' · no price given, so nothing goes into Sales'),
       payload: {
         animal_id: a.id, sale_date: when,
         sale_price: price, buyer: str(input.buyer), notes: str(input.notes),
@@ -638,28 +641,84 @@ const sellAnimal: WriteAction = {
   },
 
   async execute(payload, ctx) {
-    if (!isUuid(payload.animal_id)) return { error: 'That animal reference is not valid' }
+    const animalId = payload.animal_id as string
+    if (!isUuid(animalId))          return { error: 'That animal reference is not valid' }
     if (!isDate(payload.sale_date)) return { error: 'A sale needs a real date' }
 
     // Re-checked at write time, not just at proposal time. A treatment can be
     // logged in the gap between the two, and this is the check that keeps meat
     // with a drug still in it off a truck.
-    const hold = await withdrawalHold(payload.animal_id as string, payload.sale_date as string)
+    const hold = await withdrawalHold(animalId, payload.sale_date as string)
     if (hold) return { error: hold }
+
+    const when  = payload.sale_date as string
+    const price = num(payload.sale_price)
 
     const { error } = await db(ctx).from('animals').update({
       status: 'sold',
       disposition: 'sold',
-      disposition_date: payload.sale_date as string,
+      disposition_date: when,
       disposition_notes: str(payload.notes),
-    }).eq('id', payload.animal_id as string)
+    }).eq('id', animalId)
 
     if (error) return { error: error.message }
+
+    // ── The money ───────────────────────────────────────────────────────────
+    //
+    // This used to stop at the line above: the tool took a sale_price, read it
+    // back in the proposal, and then wrote nothing but a status, telling the
+    // rancher to "record the money against it in Sales". #71 Yellow went out on
+    // Oct 25, 2026 and the price went nowhere — the animal is marked sold and
+    // the sale does not exist, so the proceeds are missing from the P&L and
+    // Schedule F with nothing on screen to say so.
+    //
+    // A failure here does not undo the sale. The animal IS sold, and a wrong
+    // status is worse than a missing receipt, so this reports instead.
+    let moneyNote = ''
+    if (price != null && price > 0) {
+      // owner_id is snapshotted off the animal, as app/api/animals/[id]/sell
+      // does: it records who sold it, which a later transfer must not rewrite.
+      const { data: sellerRow } = await createAdminClient()
+        .from('animals').select('owner_id, origin').eq('id', animalId).maybeSingle()
+      const seller = sellerRow as { owner_id: string | null; origin: string | null } | null
+
+      const { error: saleErr } = await db(ctx).from('sales').insert({
+        animal_id:      animalId,
+        sale_date:      when,
+        buyer:          str(payload.buyer),
+        gross_proceeds: price,
+        notes:          str(payload.notes),
+        owner_id:       seller?.owner_id ?? null,
+        origin:         seller?.origin ?? null,
+      })
+      moneyNote = saleErr
+        ? ` The ${money(price)} did NOT save (${saleErr.message}) — it has to go in under Sales.`
+        : ` ${money(price)} recorded against it in Sales.`
+    }
+
+    // ── Off the pasture ─────────────────────────────────────────────────────
+    //
+    // Shared expenses are pro-rated by grazing_assignments, not by
+    // animals.status, so an assignment left open keeps earning animal-days for
+    // an animal that has gone — overcharging its owner and undercharging
+    // everyone else for the rest of the quarter. The sell API route closes
+    // these; this one did not, which is why #71 was still grazing Burgess Road
+    // seven weeks after he was sold.
+    const { data: closed, error: grazeErr } = await db(ctx)
+      .from('grazing_assignments')
+      .update({ end_date: when })
+      .eq('animal_id', animalId)
+      .is('end_date', null)
+      .select('id')
+
+    const grazeNote = grazeErr
+      ? ` Still shows as grazing, though (${grazeErr.message}) — close that by hand or the quarter splits wrong.`
+      : (closed ?? []).length > 0 ? ' Taken off the pasture as of that date.' : ''
+
     return {
-      confirmation: `Marked sold on ${payload.sale_date}.` +
-        (payload.sale_price ? ` Record the money against it in Sales when you get the ticket.` : ''),
+      confirmation: `Marked sold on ${when}.${moneyNote}${grazeNote}`,
       table: 'animals',
-      rowId: payload.animal_id as string,
+      rowId: animalId,
     }
   },
 }
