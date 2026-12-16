@@ -2,6 +2,7 @@ export const dynamic = 'force-dynamic'
 
 import { NextRequest, NextResponse } from 'next/server'
 import { createAdminClient } from '@/lib/supabase/admin'
+import { selfOwnerId } from '@/lib/ranch-owned'
 import { notifyTransfer } from '@/lib/notify-transactions'
 import { describeAnimal } from '@/lib/animal-label'
 import { fmtDate } from '@/lib/format'
@@ -61,10 +62,16 @@ export async function POST(req: NextRequest, { params }: Params) {
   // as owner_id null — so with the animal not yet updated, the trigger reads
   // the seller and stamps the buyer's new assignment with the seller's name.
   // Tested: doing it the other way round left two head billed to Andy in Q4.
+  //
+  // "Back to the ranch" now names the ranch rather than blanking the column,
+  // so an animal bought back shows Legacy Land & Cattle as its owner like any
+  // other. isRanchOwned() still reads a legacy NULL the same way.
+  const buyerOwnerId = to_owner_id || (await selfOwnerId(supabase))
+
   await supabase
     .from('animals')
     .update({
-      owner_id:        to_owner_id     || null,
+      owner_id:        buyerOwnerId,
       fmv_at_transfer: fmv_at_transfer ?? null,
     })
     .eq('id', animal_id)
@@ -94,7 +101,7 @@ export async function POST(req: NextRequest, { params }: Params) {
     // moving its owner is right and splitting it would leave a zero-day row.
     if (row.start_date > on) {
       await supabase.from('grazing_assignments')
-        .update({ owner_id: to_owner_id || null }).eq('id', row.id)
+        .update({ owner_id: buyerOwnerId }).eq('id', row.id)
       continue
     }
 
@@ -111,7 +118,7 @@ export async function POST(req: NextRequest, { params }: Params) {
       lease_id:   row.lease_id,
       start_date: nextDay,
       end_date:   null,
-      owner_id:   to_owner_id || null,
+      owner_id:   buyerOwnerId,
       notes:      `Opened on transfer from ${id}`,
     })
     if (!reErr) reopened++

@@ -94,7 +94,25 @@ export interface WriteAction {
 }
 
 const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : null)
-const num = (v: unknown) => { const n = Number(v); return Number.isFinite(n) ? n : null }
+/**
+ * A number, or null when there isn't one.
+ *
+ * The null and empty-string cases are spelled out because Number(null) and
+ * Number('') are both 0, not NaN -- so "no weight given" came back as a weight
+ * of zero. prepare() put `weaning_weight_lbs: null` in the payload, execute()
+ * read it as 0, and the guard `lbs !== null && lbs < 20` saw 0, not null:
+ * every one of seven weanings proposed without a weight was refused on confirm
+ * as "not in a believable range". The weight was optional, as documented; it
+ * was this helper that disagreed.
+ *
+ * Anything else that reads an absent number through num() was wrong the same
+ * way, which is why the fix belongs here and not in the weaning check.
+ */
+const num = (v: unknown) => {
+  if (v === null || v === undefined || v === '') return null
+  const n = Number(v)
+  return Number.isFinite(n) ? n : null
+}
 const isDate = (v: unknown) => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v)
 const isUuid = (v: unknown) =>
   typeof v === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v)

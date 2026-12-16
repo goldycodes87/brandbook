@@ -2,6 +2,7 @@ export const dynamic = 'force-dynamic'
 
 import { NextRequest, NextResponse } from 'next/server'
 import { createAdminClient } from '@/lib/supabase/admin'
+import { isLessorOwned, isRanchOwned, selfOwnerId } from '@/lib/ranch-owned'
 
 export async function GET(req: NextRequest) {
   const supabase = createAdminClient()
@@ -25,8 +26,13 @@ export async function GET(req: NextRequest) {
     return acc
   }, {})
 
-  const owned    = active.filter((a: any) => a.owner_id != null).length
-  const unowned  = active.filter((a: any) => a.owner_id == null).length
+  // "Ranch-owned" covers both conventions -- owner_id NULL and owner_id = the
+  // is_self owner row -- so the two numbers still add up to the active herd
+  // after Grant's own cattle were given his owner row. A raw null test counted
+  // all twelve of them as a lessor's.
+  const selfId   = await selfOwnerId(supabase)
+  const owned    = active.filter((a: any) => isLessorOwned(a.owner_id, selfId)).length
+  const unowned  = active.filter((a: any) => isRanchOwned(a.owner_id, selfId)).length
 
   // Deaths disposed in the year
   const deaths = (allAnimals ?? []).filter((a: any) =>

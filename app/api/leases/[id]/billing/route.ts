@@ -8,6 +8,7 @@ import {
   calcPeriodLevelCost,
   getRateLabel,
 } from '@/lib/lease-calculations'
+import { isLessorOwned, selfOwnerId } from '@/lib/ranch-owned'
 
 function daysBetween(start: string, end: string): number {
   const s = new Date(start + 'T00:00:00')
@@ -36,6 +37,10 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
   const allAssignments = (assignRes.data ?? []) as unknown as Array<{
     animal_id: string; start_date: string; end_date: string | null
   }>
+
+  // Needed before any billable/not-billable decision below: which owner row is
+  // the ranch itself.
+  const selfId = await selfOwnerId(supabase)
 
   const isHomeRanch  = Boolean(lease.is_home_ranch)
   const rateType     = lease.rate_type as string | null
@@ -149,8 +154,13 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
 
       const overlapDays = calcOverlapDays(assign.start_date, assign.end_date, pStart, pEnd)
 
-      // Home ranch: ranch-owned animals tracked but not billed
-      const isBillable = !isHomeRanch || animal.owner_id !== null
+      // Home ranch: ranch-owned animals tracked but not billed.
+      //
+      // isLessorOwned, not `owner_id !== null`. The ranch's own cattle are
+      // owner_id = the is_self owner now, not NULL, and a raw null test would
+      // read them as a lessor's -- invoicing Grant for grazing his own herd on
+      // his own home place.
+      const isBillable = !isHomeRanch || isLessorOwned(animal.owner_id, selfId)
 
       share.animal_count++
       share.animal_days += overlapDays
@@ -177,7 +187,7 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
     if (periodLevelCost > 0 && totalBillableAnimalDays > 0) {
       for (const share of ownerShares.values()) {
         // only distribute to billable owners
-        const isBillableOwner = !isHomeRanch || share.owner_id !== null
+        const isBillableOwner = !isHomeRanch || isLessorOwned(share.owner_id, selfId)
         if (isBillableOwner) {
           share.cost += periodLevelCost * (share.animal_days / totalBillableAnimalDays)
         }
@@ -191,7 +201,7 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
     // Total cost for this period
     let calculatedCost = 0
     for (const share of ownerShares.values()) {
-      const isBillable = !isHomeRanch || share.owner_id !== null
+      const isBillable = !isHomeRanch || isLessorOwned(share.owner_id, selfId)
       if (isBillable) calculatedCost += share.cost
     }
 

@@ -2,6 +2,7 @@ export const dynamic = 'force-dynamic'
 
 import { NextRequest, NextResponse } from 'next/server'
 import { createAdminClient } from '@/lib/supabase/admin'
+import { isLessorOwned, isRanchOwned, selfOwnerId } from '@/lib/ranch-owned'
 import { generateReportPdfBuffer, ReportSection } from '@/lib/generate-invoice-pdf'
 import { uploadToR2 } from '@/lib/r2'
 
@@ -304,6 +305,7 @@ export async function POST(req: NextRequest) {
 
       const { data: allAnimals } = await supabase.from('animals').select('id, sex, status, owner_id, disposition_date')
       const active = (allAnimals ?? []).filter((a: any) => a.status === 'active')
+      const selfId = await selfOwnerId(supabase)
       const bySex: Record<string, number> = {}
       for (const a of active) bySex[a.sex ?? 'unknown'] = (bySex[a.sex ?? 'unknown'] ?? 0) + 1
       const deaths = (allAnimals ?? []).filter((a: any) =>
@@ -341,8 +343,11 @@ export async function POST(req: NextRequest) {
       sections.push({ heading: 'Active Herd', rows: [
         { label: 'Total active', value: nn(active.length) },
         ...Object.entries(bySex).sort().map(([sex, count]) => ({ label: sex.charAt(0).toUpperCase() + sex.slice(1), value: nn(count) })),
-        { label: 'Owned by lessors', value: nn(active.filter((a: any) => a.owner_id != null).length) },
-        { label: 'Ranch-owned',      value: nn(active.filter((a: any) => a.owner_id == null).length) },
+        // Both conventions for "the ranch owns it" -- owner_id NULL and
+        // owner_id = the is_self owner -- or the twelve head Grant was given
+        // his own owner row for would all count as a lessor's.
+        { label: 'Owned by lessors', value: nn(active.filter((a: any) => isLessorOwned(a.owner_id, selfId)).length) },
+        { label: 'Ranch-owned',      value: nn(active.filter((a: any) => isRanchOwned(a.owner_id, selfId)).length) },
         { label: `Deaths in ${year}`, value: nn(deaths) },
       ]})
 

@@ -52,7 +52,14 @@ export interface ToolContext {
 type DB = ReturnType<typeof createAdminClient>
 
 const str = (v: unknown) => (typeof v === 'string' ? v.trim() : '')
-const num = (v: unknown) => { const n = Number(v); return Number.isFinite(n) ? n : null }
+// Number(null) and Number('') are 0, not NaN, so an absent number read back as
+// a real zero. See the fuller note on num() in write-actions.ts -- here it meant
+// an explicit `quarter: null` became quarter 0 instead of the current quarter.
+const num = (v: unknown) => {
+  if (v === null || v === undefined || v === '') return null
+  const n = Number(v)
+  return Number.isFinite(n) ? n : null
+}
 const money = (n: number) => `$${n.toFixed(2)}`
 const isDate = (v: unknown) => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v)
 
