@@ -2126,16 +2126,21 @@ const endGrazing: WriteAction = {
       }
     }
 
+    // Colour included, not just the number: two animals share #45 here, so
+    // "#45, #45" in an error names neither of them.
+    const shown = (r: Row) =>
+      `#${r.animals?.tag_number}${r.animals?.ear_tag_color ? ` ${r.animals.ear_tag_color}` : ''}`
+
     const tooEarly = open.filter(r => r.start_date && r.start_date > (when as string))
     if (tooEarly.length) {
       return {
-        error: `${tooEarly.map(r => `#${r.animals?.tag_number}`).join(', ')} went on after ${when}. ` +
+        error: `${tooEarly.map(shown).join(', ')} went on after ${when} ` +
+               `(${tooEarly.map(r => r.start_date).sort()[0]} at the earliest). ` +
                'A lease cannot end before it started.',
       }
     }
 
-    const shownTags = open.map(r =>
-      `#${r.animals?.tag_number}${r.animals?.ear_tag_color ? ` ${r.animals.ear_tag_color}` : ''}`)
+    const shownTags = open.map(shown)
 
     return {
       summary:
