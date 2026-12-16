@@ -137,7 +137,7 @@ const db = (ctx: ActionContext) => createAdminClient(ctx.actorName)
  * actually costs something, and it is silent.
  */
 async function resolveAnimal(tag: string, earTagColor?: string | null): Promise<
-  | { animal: { id: string; tag_number: string; name: string | null; sex: string | null; status: string | null; ear_tag_color: string | null } }
+  | { animal: { id: string; tag_number: string; name: string | null; sex: string | null; status: string | null; ear_tag_color: string | null; owner_id: string | null } }
   | { error: string }
 > {
   const supabase = createAdminClient()
@@ -160,13 +160,16 @@ async function resolveAnimal(tag: string, earTagColor?: string | null): Promise<
 
   const { data } = await supabase
     .from('animals')
-    .select('id, tag_number, name, sex, status, ear_tag_color')
+    // owner_id comes along because several actions need to know whose animal
+    // this is before they write -- a calf takes the dam's owner, and an expense
+    // tagged to an animal lands on that animal's owner.
+    .select('id, tag_number, name, sex, status, ear_tag_color, owner_id')
     .or(`tag_number.ilike.${needle},name.ilike.%${needle}%`)
     .limit(6)
 
   let rows = (data ?? []) as Array<{
     id: string; tag_number: string; name: string | null; sex: string | null
-    status: string | null; ear_tag_color: string | null
+    status: string | null; ear_tag_color: string | null; owner_id: string | null
   }>
 
   if (rows.length === 0) return { error: `No animal matching "${tag}".` }
@@ -391,6 +394,7 @@ const createAnimal: WriteAction = {
     dob:        D('Date of birth. Optional.'),
     breed:      S('Breed. Optional.'),
     ear_tag_color: S('Ear tag colour. Optional.'),
+    owner:      S('Whose it is, e.g. "Doug" or "P&L Cattle". Defaults to the ranch\'s own.'),
     notes:      S('Notes. Optional.'),
   },
   required: ['tag_number', 'sex'],
@@ -405,23 +409,65 @@ const createAnimal: WriteAction = {
     const dob = input.dob == null ? null : (isDate(input.dob) ? (input.dob as string) : undefined)
     if (dob === undefined) return { error: `"${input.dob}" is not a date I can use.` }
 
+    const color = str(input.ear_tag_color)
     const supabase = createAdminClient()
-    const { data: clash } = await supabase
-      .from('animals').select('id, status').ilike('tag_number', tag).maybeSingle()
-    if (clash) {
-      return { error: `Tag ${tag} is already on the books (${(clash as { status: string }).status}). Pick another, or tell me to edit that one.` }
+
+    // Tag + colour, not tag alone. Two animals legitimately wear #45 here in
+    // different colours, and the old check had it both ways: with exactly one
+    // #45 on the books it refused a second, and with two already there
+    // .maybeSingle() errored, the error was discarded, and the duplicate went
+    // straight in.
+    const { data: sameTag } = await supabase
+      .from('animals').select('id, status, ear_tag_color').ilike('tag_number', tag)
+
+    const existing = (sameTag ?? []) as Array<{ id: string; status: string; ear_tag_color: string | null }>
+    const sameColor = existing.filter(
+      e => (e.ear_tag_color ?? '').toLowerCase() === (color ?? '').toLowerCase(),
+    )
+    if (sameColor.length > 0) {
+      return {
+        error: `${color ? `#${tag} ${color}` : `Tag ${tag}`} is already on the books ` +
+               `(${sameColor[0].status}). Pick another, or tell me to edit that one.`,
+      }
+    }
+    if (existing.length > 0 && !color) {
+      return {
+        error: `There ${existing.length === 1 ? 'is already a' : `are already ${existing.length}`} ` +
+               `#${tag} on the books (${existing.map(e => e.ear_tag_color ?? 'no colour').join(', ')}). ` +
+               'What colour is this one?',
+      }
+    }
+
+    // Unowned is a real answer now -- it means the ranch -- so it is resolved
+    // and named here rather than left blank for the billing to interpret.
+    let ownerId: string | null = null
+    let ownerName: string
+    if (str(input.owner)) {
+      const found = await resolveOwner(str(input.owner) ?? '')
+      if ('error' in found) return { error: found.error }
+      ownerId = found.id
+      ownerName = found.name
+    } else {
+      const { data: self } = await supabase
+        .from('grazing_owners').select('id, name, company_name, owner_name')
+        .eq('is_self', true).maybeSingle()
+      const s = self as { id: string; name: string | null; company_name: string | null; owner_name: string | null } | null
+      ownerId = s?.id ?? null
+      ownerName = s ? (s.company_name || s.owner_name || s.name || 'the ranch') : 'the ranch'
     }
 
     return {
-      summary: `Add ${sex} #${tag}${str(input.name) ? ` (${str(input.name)})` : ''}` +
-               `${dob ? `, born ${dob}` : ''}${str(input.breed) ? `, ${str(input.breed)}` : ''}`,
+      summary: `Add ${sex} #${tag}${color ? ` ${color}` : ''}${str(input.name) ? ` (${str(input.name)})` : ''}` +
+               `${dob ? `, born ${dob}` : ''}${str(input.breed) ? `, ${str(input.breed)}` : ''}` +
+               ` · ${ownerName}'s`,
       payload: {
         tag_number: tag,
         sex,
         name: str(input.name),
         dob,
         breed: str(input.breed),
-        ear_tag_color: str(input.ear_tag_color),
+        ear_tag_color: color,
+        owner_id: ownerId,
         notes: str(input.notes),
       },
     }
@@ -434,9 +480,21 @@ const createAnimal: WriteAction = {
     if (!sex) return { error: 'A new animal needs a valid sex' }
     if (payload.dob != null && !isDate(payload.dob)) return { error: 'That date of birth is not valid' }
 
+    if (payload.owner_id != null && !isUuid(payload.owner_id)) {
+      return { error: 'That owner reference is not valid' }
+    }
+
     const supabase = db(ctx)
-    const { data: clash } = await supabase.from('animals').select('id').ilike('tag_number', tag).maybeSingle()
-    if (clash) return { error: `Tag ${tag} is already taken` }
+    const color = str(payload.ear_tag_color)
+
+    // Re-checked on the same terms as the proposal: tag AND colour. Checking
+    // the tag alone here would refuse a legitimate second #45 that prepare()
+    // had already accepted.
+    const { data: sameTag } = await supabase
+      .from('animals').select('id, ear_tag_color').ilike('tag_number', tag)
+    const clash = ((sameTag ?? []) as Array<{ ear_tag_color: string | null }>)
+      .some(e => (e.ear_tag_color ?? '').toLowerCase() === (color ?? '').toLowerCase())
+    if (clash) return { error: `${color ? `#${tag} ${color}` : `Tag ${tag}`} is already taken` }
 
     const { data, error } = await supabase.from('animals').insert({
       tag_number: tag,
@@ -445,13 +503,14 @@ const createAnimal: WriteAction = {
       name:  str(payload.name),
       dob:   (payload.dob as string) ?? null,
       breed: str(payload.breed),
-      ear_tag_color: str(payload.ear_tag_color),
+      ear_tag_color: color,
+      owner_id: (payload.owner_id as string) ?? null,
       notes: str(payload.notes),
     }).select('id').single()
 
     if (error) return { error: error.message }
     return {
-      confirmation: `Added #${tag} to the herd.`,
+      confirmation: `Added #${tag}${color ? ` ${color}` : ''} to the herd.`,
       table: 'animals',
       rowId: (data as { id: string }).id,
     }
@@ -1384,9 +1443,24 @@ const recordCalving: WriteAction = {
       if (clash) return { error: `Tag ${calfTag} is already on the books.` }
     }
 
+    // Whose calf it is, said in the proposal. It follows the dam and nobody
+    // chooses it, so the only chance to catch a cow filed under the wrong owner
+    // is before the calf is on the books under that owner too.
+    let calfOwner = ''
+    if (calfTag) {
+      const supabase = createAdminClient()
+      const { data: ownerRow } = await supabase
+        .from('grazing_owners')
+        .select('name, company_name, owner_name')
+        .eq('id', found.animal.owner_id ?? '')
+        .maybeSingle()
+      const o = ownerRow as { name: string | null; company_name: string | null; owner_name: string | null } | null
+      calfOwner = o ? `, ${o.company_name || o.owner_name || o.name}'s` : ', no owner on the dam'
+    }
+
     return {
       summary: `${label(found.animal)} calved ${when}` +
-               `${calfTag ? ` — ${calfSex} calf tagged #${calfTag}` : ' (calving only, no calf record)'}`,
+               `${calfTag ? ` — ${calfSex} calf tagged #${calfTag}${calfOwner}` : ' (calving only, no calf record)'}`,
       payload: {
         animal_id: found.animal.id, event_date: when,
         calf_tag: calfTag, calf_sex: calfSex,
@@ -1413,6 +1487,15 @@ const recordCalving: WriteAction = {
       const { data: clash } = await supabase.from('animals').select('id').ilike('tag_number', calfTag).maybeSingle()
       if (clash) return { error: `Tag ${calfTag} is already taken` }
 
+      // The calf belongs to whoever owns the dam.
+      //
+      // It used to be inserted with no owner_id at all, so a calf out of one of
+      // Doug's cows was born into the ranch's column: not his to sell, not a
+      // pair calf against his dam for billing, and counted as a full animal-day
+      // on the wrong side of every shared split for the rest of the quarter.
+      const { data: damRow } = await supabase
+        .from('animals').select('owner_id').eq('id', damId).maybeSingle()
+
       const { data: calf, error: calfErr } = await supabase.from('animals').insert({
         tag_number: calfTag,
         sex: 'calf',
@@ -1420,6 +1503,7 @@ const recordCalving: WriteAction = {
         status: 'active',
         dob: payload.event_date as string,
         dam_id: damId,
+        owner_id: (damRow as { owner_id: string | null } | null)?.owner_id ?? null,
         birth_weight_lbs: num(payload.birth_weight_lbs),
         age_class: 'calf',
       }).select('id').single()
