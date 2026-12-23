@@ -10,6 +10,9 @@ import {
 } from '@/lib/lease-calculations'
 import { loadOwnerHerd, loadShares } from '@/lib/animal-shares'
 import { grazingCatchUp } from '@/lib/grazing-catchup'
+import { buildReport, OWNER_REPORTS, REPORT_KINDS, type ReportKind } from '@/lib/ranch-reports'
+import { generateReportPdfBuffer } from '@/lib/generate-invoice-pdf'
+import { uploadToR2 } from '@/lib/r2'
 import {
   adjustEpd, AB_TRAITS, TRAIT_LABEL, TRAIT_COLUMN,
   TABLE_EDITION, TABLE_SOURCE, TABLE_URL, type AbTrait,
@@ -1116,6 +1119,79 @@ const leaseEstimate: RancherTool = {
  * another owner here, at the value agreed at transfer. Home-raised animals
  * cost nothing to acquire and say so rather than showing a blank.
  */
+/**
+ * The same five reports as the Reports page, from the same calculation. The
+ * figures come back already formatted, so what the assistant reads out and what
+ * is printed on the PDF cannot differ.
+ */
+const runReport: RancherTool = {
+  spec: {
+    name: 'run_report',
+    description:
+      "Runs one of the yearly reports from the Reports page and returns its figures and notes. " +
+      "schedule_f: an owner's farm income and expenses for his accountant (not available for the ranch itself). " +
+      "pl: profit and loss for one owner, or for the ranch when the owner is Legacy or 'me'. " +
+      "grazing: what every owner was billed and has paid. " +
+      "herd: head counts, sales, breeding, calving, weaning and health for the whole herd. " +
+      "owner_summary: one owner's cattle, sales and invoices. " +
+      "Read the notes out with the numbers: they say what is not counted. " +
+      "For what an owner owes for a quarter use owner_bill, and for what he paid for cattle use purchase_report.",
+    input_schema: {
+      type: 'object',
+      properties: {
+        report: { type: 'string', enum: [...REPORT_KINDS], description: 'Which report.' },
+        owner:  { type: 'string', description: "Whose, as the rancher says it. Required for schedule_f, pl and owner_summary." },
+        year:   { type: 'number', description: 'Four digits. Defaults to this year.' },
+        pdf:    { type: 'boolean', description: 'True to also make the PDF and return a link to it. Only when he asks for a file or a printout.' },
+      },
+      required: ['report'],
+    },
+  },
+  async run(input, ctx) {
+    const kind = str(input.report) as ReportKind
+    if (!REPORT_KINDS.includes(kind)) return { note: `There is no "${str(input.report)}" report.`, reports: [...REPORT_KINDS] }
+
+    const year = num(input.year) ?? Number(ctx.today.slice(0, 4))
+    if (!Number.isInteger(year) || year < 2000 || year > 2100) return { note: 'Give the year as four digits.' }
+
+    const supabase = createAdminClient()
+    let ownerId: string | undefined
+    if (OWNER_REPORTS.includes(kind)) {
+      if (!str(input.owner)) return { note: 'That report is for one owner. Ask whose.' }
+      const { match, candidates } = await matchOwner(supabase, str(input.owner))
+      if (!match) {
+        return candidates.length
+          ? { note: `More than one owner matches "${str(input.owner)}"`, candidates: candidates.map(ownerLabel) }
+          : { note: `No owner matches "${str(input.owner)}"` }
+      }
+      if (kind === 'schedule_f' && ownedByRanch(match)) {
+        return { note: "There is no Schedule F for the ranch itself. Run 'pl' for the ranch instead; its accountant decides how that goes on a return." }
+      }
+      ownerId = match.id
+    }
+
+    const { title, sections } = await buildReport(supabase, kind, { ownerId, year })
+    let link: Record<string, string> = {}
+    if (input.pdf === true) {
+      const url = await uploadToR2(
+        `reports/${kind}/${ownerId ?? 'ranch'}-${year}.pdf`, await generateReportPdfBuffer(title, sections), 'application/pdf')
+      link = { pdf_url: url }
+    }
+    return {
+      report: title,
+      ...link,
+      sections: sections.map(s => ({
+        heading: s.heading,
+        ...(s.rows.length ? { figures: Object.fromEntries(s.rows.map(r => [r.label.trim(), r.value])) } : {}),
+        ...(s.table ? { columns: s.table.columns, rows: s.table.rows } : {}),
+        ...(s.notes?.length ? { notes: s.notes } : {}),
+      })),
+      ...(!OWNER_REPORTS.includes(kind) && str(input.owner)
+        ? { note: 'This report covers every owner. For one owner run owner_summary.' } : {}),
+    }
+  },
+}
+
 const purchaseReport: RancherTool = {
   spec: {
     name: 'purchase_report',
@@ -2377,6 +2453,7 @@ export const RANCHER_TOOLS: RancherTool[] = [
   grazingHistory,
   leaseEstimate,
   purchaseReport,
+  runReport,
   listReminders,
   searchSires,
   ...proposeTools,
