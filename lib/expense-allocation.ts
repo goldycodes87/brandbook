@@ -25,6 +25,12 @@ export interface AllocationAssignment {
   sex: string | null
   weaning_date: string | null
   dam_id: string | null
+  /**
+   * Fractional owners, when the animal has more than one — a show heifer owned
+   * 50/50. Absent for every ordinary animal, and absent means wholly owner_id,
+   * so nothing here behaves differently until a share exists.
+   */
+  shares?: Array<{ owner_id: string; pct: number }>
 }
 
 export interface AllocatableExpense {
@@ -73,6 +79,12 @@ export interface AllocationInput {
   selfOwnerId?: string | null
   /** Owner per animal, for animal_specific rows whose animal may not be assigned. */
   animalOwners?: Map<string, string | null>
+  /**
+   * Fractional owners per animal, for animal_specific rows on a co-owned
+   * animal — a show heifer's vet bill divides the way she does. Animals absent
+   * from this map are wholly their own owner.
+   */
+  animalShares?: Map<string, Array<{ owner_id: string; pct: number }>>
 }
 
 export interface AllocationResult {
@@ -124,6 +136,23 @@ function findPairCalfIds(assignments: AllocationAssignment[], windowEnd: string)
 }
 
 /**
+ * How one animal's days divide between its owners.
+ *
+ * One whole portion to owner_id when the animal has no shares, which is every
+ * animal but the co-owned few — so this is the identity function for all the
+ * arithmetic that existed before fractional ownership did.
+ */
+function portionsOf(
+  a: AllocationAssignment,
+  amount: number,
+): Array<{ owner_id: string | null; amount: number }> {
+  if (!a.shares || a.shares.length === 0) return [{ owner_id: a.owner_id, amount }]
+  const total = a.shares.reduce((s, x) => s + x.pct, 0)
+  if (total <= 0) return [{ owner_id: a.owner_id, amount }]
+  return a.shares.map(s => ({ owner_id: s.owner_id, amount: (amount * s.pct) / total }))
+}
+
+/**
  * The first day a calf earns animal-days of its own: the day it was weaned.
  *
  * A calf weaned partway through a quarter rode with its dam for the first part
@@ -161,8 +190,10 @@ export function computeHerdDays(input: {
     // that day, not from the start of the quarter. See countFrom.
     const days = calcOverlapDays(a.start_date, a.end_date, countFrom(a, windowStart), windowEnd)
     if (days <= 0) continue
-    const key = a.owner_id ?? selfOwnerId ?? null
-    byOwner.set(key, (byOwner.get(key) ?? 0) + days)
+    for (const part of portionsOf(a, days)) {
+      const key = part.owner_id ?? selfOwnerId ?? null
+      byOwner.set(key, (byOwner.get(key) ?? 0) + part.amount)
+    }
     total += days
   }
 
@@ -274,6 +305,31 @@ export function computeExpenseAllocations(input: AllocationInput): AllocationRes
       // The row's own owner_id is authoritative — it was stamped from the
       // animal at save time, and the animal may have changed hands since.
       const owner = expense.owner_id ?? animalOwners.get(expense.animal_id) ?? null
+
+      // A co-owned animal's own costs divide the way she does: half her vet
+      // bill to each of the two who own her. Split in whole cents so the parts
+      // come back to the bill exactly.
+      const animalShares = input.animalShares?.get(expense.animal_id)
+      if (animalShares && animalShares.length > 1) {
+        const weights = animalShares.map(sh => ({ key: ownerKeyOf(sh.owner_id), weight: sh.pct }))
+        const parts = splitCents(amount, weights)
+        const whole = animalShares.reduce((t, sh) => t + sh.pct, 0)
+        for (const [key, share] of parts) {
+          if (share === 0) continue
+          const pct = animalShares.find(sh => ownerKeyOf(sh.owner_id) === key)?.pct ?? 0
+          allocations.push({
+            expense_id: expense.id,
+            owner_id:   key,
+            amount:     share,
+            share_note: `${((pct / whole) * 100).toFixed(1)}% share of the animal`,
+            kind,
+            days: 0,
+            total_days: 0,
+          })
+        }
+        continue
+      }
+
       allocations.push({
         expense_id: expense.id,
         owner_id:   ownerKeyOf(owner),
@@ -303,8 +359,12 @@ export function computeExpenseAllocations(input: AllocationInput): AllocationRes
       if (!includeCalves && perExpensePairCalves.has(a.animal_id)) continue
       const days = calcOverlapDays(a.start_date, a.end_date, countFrom(a, win.start), win.end)
       if (days <= 0) continue
-      const key = ownerKeyOf(a.owner_id)
-      daysByOwner.set(key, (daysByOwner.get(key) ?? 0) + days)
+      // A co-owned animal's days divide between its owners. With no shares
+      // this is one whole portion to owner_id, exactly as before.
+      for (const part of portionsOf(a, days)) {
+        const key = ownerKeyOf(part.owner_id)
+        daysByOwner.set(key, (daysByOwner.get(key) ?? 0) + part.amount)
+      }
       totalDays += days
     }
 

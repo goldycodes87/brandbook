@@ -123,6 +123,12 @@ export interface BillableAnimal {
   dam_id: string | null
   /** For the invoice line, so a part charge names the animal it is for. */
   label?: string
+  /**
+   * The fraction of this animal the owner being billed holds, 0–1. Absent or 1
+   * for an animal they own outright, which is nearly all of them. A show heifer
+   * owned half costs half the per-head rate.
+   */
+  share?: number
 }
 
 /**
@@ -161,6 +167,8 @@ export function grazingForQuarter(
   pairCalves: number
   head: number
   partCharges: Array<{ label: string; weanedOn: string; months: number; amount: number }>
+  /** Animals billed at less than a whole head, because they are owned in part. */
+  partShares: Array<{ label: string; share: number; amount: number }>
   total: number
 } {
   const ids = new Set(animals.map(a => a.id))
@@ -174,6 +182,7 @@ export function grazingForQuarter(
   let fullUnits = 0
   let pairCalves = 0
   const partCharges: Array<{ label: string; weanedOn: string; months: number; amount: number }> = []
+  const partShares: Array<{ label: string; share: number; amount: number }> = []
 
   for (const a of animals) {
     const isCalf   = a.sex?.toLowerCase() === 'calf'
@@ -188,11 +197,25 @@ export function grazingForQuarter(
       const from = new Date(`${weaned}T00:00:00Z`).getTime()
       const days = Math.round((qEnd - from) / dayMs) + 1
       const months = (days / quarterDays) * 3
+      const held = a.share ?? 1
       partCharges.push({
         label: a.label ?? a.id,
         weanedOn: weaned,
         months: Math.round(months * 100) / 100,
-        amount: Math.round(months * rate * 100) / 100,
+        amount: Math.round(months * rate * held * 100) / 100,
+      })
+      continue
+    }
+
+    // Owned in part: billed in part. A half-interest in a heifer is half the
+    // per-head rate, and it gets its own line rather than being rounded into
+    // the head count, where half a head would read as an error.
+    const held = a.share ?? 1
+    if (held < 1) {
+      partShares.push({
+        label: a.label ?? a.id,
+        share: held,
+        amount: Math.round(held * rate * 3 * 100) / 100,
       })
       continue
     }
@@ -200,10 +223,13 @@ export function grazingForQuarter(
     fullUnits++
   }
 
-  const total =
-    Math.round((fullUnits * rate * 3 + partCharges.reduce((s, p) => s + p.amount, 0)) * 100) / 100
+  const total = Math.round((
+    fullUnits * rate * 3
+    + partCharges.reduce((s, p) => s + p.amount, 0)
+    + partShares.reduce((s, p) => s + p.amount, 0)
+  ) * 100) / 100
 
-  return { fullUnits, pairCalves, head: animals.length, partCharges, total }
+  return { fullUnits, pairCalves, head: animals.length, partCharges, partShares, total }
 }
 
 export function getRateLabel(

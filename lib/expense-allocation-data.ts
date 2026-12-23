@@ -7,6 +7,7 @@
 // query drifting apart is how "pending" and "invoiced" stopped agreeing.
 
 import type { SupabaseClient } from '@supabase/supabase-js'
+import { loadShares } from '@/lib/animal-shares'
 import {
   computeExpenseAllocations,
   computeHerdDays,
@@ -261,6 +262,20 @@ export async function loadQuarterAllocations(
   // Over the quarter itself, not the widened span — this is the headline
   // "% of the herd", which should not shift because one expense spilled a
   // month either side of the quarter.
+  // Fractional ownership, read as of the window's end so a quarter already
+  // billed keeps the split it was billed on. Every animal without share rows
+  // is absent here and is wholly its own owner, which is all of them until
+  // somebody records a share — so this adds nothing to any existing figure.
+  const sharesByAnimal = await loadShares(
+    supabase,
+    [...new Set([...animalIds, ...assignments.map(a => a.animal_id)])],
+    windowEnd,
+  )
+  for (const a of assignments) {
+    const sh = sharesByAnimal.get(a.animal_id)
+    if (sh && sh.length > 0) a.shares = sh
+  }
+
   const herdDays = computeHerdDays({ assignments, windowStart, windowEnd, selfOwnerId })
 
   const wholeHerd = allExpenses.filter(e => !e.is_lease_specific)
@@ -272,6 +287,7 @@ export async function loadQuarterAllocations(
       windowEnd,
       selfOwnerId,
       animalOwners,
+      animalShares: sharesByAnimal,
     })
     allocations.push(...res.allocations)
     unallocated.push(...res.unallocated)
@@ -304,6 +320,7 @@ export async function loadQuarterAllocations(
       windowEnd,
       selfOwnerId,
       animalOwners,
+      animalShares: sharesByAnimal,
     })
     allocations.push(...res.allocations)
     unallocated.push(...res.unallocated)
