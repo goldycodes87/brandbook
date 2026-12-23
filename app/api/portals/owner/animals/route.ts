@@ -9,13 +9,31 @@ export async function GET() {
   if (!session) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
 
   const supabase = createAdminClient()
+
+  // Animals this owner holds a share of, as well as the ones wholly theirs.
+  // A show heifer owned 50/50 belongs on both men's screens; without this she
+  // appears only for whoever happens to be in animals.owner_id and the other
+  // owner cannot see the animal he is being billed for.
+  const { data: shareRows } = await supabase
+    .from('animal_shares')
+    .select('animal_id')
+    .eq('owner_id', session.id)
+    .is('effective_to', null)
+  const sharedIds = [...new Set(
+    ((shareRows ?? []) as Array<{ animal_id: string }>).map(r => r.animal_id),
+  )]
+
   const { data, error } = await supabase
     .from('animals')
     // photos and dob were missing, which is why every card in the portal
     // showed a cow emoji: the page has rendered a photo since it shipped and
     // was never sent one. Four of Doug's six head have a picture on file.
     .select('id, tag_number, name, sex, breed, status, photos, dob, ear_tag_color')
-    .eq('owner_id', session.id)
+    .or(
+      sharedIds.length
+        ? `owner_id.eq.${session.id},id.in.(${sharedIds.join(',')})`
+        : `owner_id.eq.${session.id}`,
+    )
     // What he owns now, not everything that was ever his.
     //
     // There was no status filter, so an owner's herd screen listed animals he

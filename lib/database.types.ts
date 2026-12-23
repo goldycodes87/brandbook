@@ -257,6 +257,55 @@ export type Database = {
           },
         ]
       }
+      animal_shares: {
+        Row: {
+          animal_id: string
+          created_at: string | null
+          effective_from: string
+          effective_to: string | null
+          id: string
+          notes: string | null
+          owner_id: string
+          share_pct: number
+        }
+        ComputedFields: never
+        Insert: {
+          animal_id: string
+          created_at?: string | null
+          effective_from: string
+          effective_to?: string | null
+          id?: string
+          notes?: string | null
+          owner_id: string
+          share_pct: number
+        }
+        Update: {
+          animal_id?: string
+          created_at?: string | null
+          effective_from?: string
+          effective_to?: string | null
+          id?: string
+          notes?: string | null
+          owner_id?: string
+          share_pct?: number
+        }
+        Relationships: [
+          {
+            foreignKeyName: "animal_shares_animal_id_fkey"
+            columns: ["animal_id"]
+            isOneToOne: false
+            referencedRelation: "animals"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "animal_shares_owner_id_fkey"
+            columns: ["owner_id"]
+            isOneToOne: false
+            referencedRelation: "grazing_owners"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       animals: {
         Row: {
           age_class: string | null

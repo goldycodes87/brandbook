@@ -21,7 +21,20 @@ export async function GET(_req: NextRequest, { params }: Params) {
     .maybeSingle()
 
   if (!animal) return NextResponse.json({ error: 'Not found' }, { status: 404 })
-  if (animal.owner_id !== session.id) return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
+
+  // Owning a share is owning her. The guard used to compare animals.owner_id
+  // alone, which would have shown a co-owner a Forbidden page for an animal he
+  // holds half of and is invoiced for.
+  if (animal.owner_id !== session.id) {
+    const { data: share } = await supabase
+      .from('animal_shares')
+      .select('id')
+      .eq('animal_id', id)
+      .eq('owner_id', session.id)
+      .is('effective_to', null)
+      .maybeSingle()
+    if (!share) return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
+  }
 
   // Fetch dam and sire separately (NEVER nested animals join — PGRST201)
   const [damRes, sireRes] = await Promise.all([

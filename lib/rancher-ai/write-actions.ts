@@ -789,18 +789,47 @@ const sellAnimal: WriteAction = {
         .from('animals').select('owner_id, origin').eq('id', animalId).maybeSingle()
       const seller = sellerRow as { owner_id: string | null; origin: string | null } | null
 
-      const { error: saleErr } = await db(ctx).from('sales').insert({
-        animal_id:      animalId,
-        sale_date:      when,
-        buyer:          str(payload.buyer),
-        gross_proceeds: price,
-        notes:          str(payload.notes),
-        owner_id:       seller?.owner_id ?? null,
-        origin:         seller?.origin ?? null,
-      })
+      // A co-owned animal sells once and pays two people. One sales row per
+      // owner, each carrying that owner's share of the proceeds, because every
+      // report downstream -- P&L, Schedule F, lifetime revenue -- reads
+      // sales.owner_id and sums gross_proceeds. Two half rows are therefore
+      // correct everywhere without touching any of them.
+      const { data: shareRows } = await createAdminClient()
+        .from('animal_shares')
+        .select('owner_id, share_pct')
+        .eq('animal_id', animalId)
+        .is('effective_to', null)
+
+      const shares = (shareRows ?? []) as Array<{ owner_id: string; share_pct: number }>
+      const whole = shares.reduce((t, sh) => t + Number(sh.share_pct), 0)
+
+      const rows = shares.length > 1 && whole > 0
+        ? shares.map(sh => ({
+            animal_id:      animalId,
+            sale_date:      when,
+            buyer:          str(payload.buyer),
+            gross_proceeds: Math.round((price * Number(sh.share_pct) / whole) * 100) / 100,
+            notes:          `${str(payload.notes) ?? ''}${str(payload.notes) ? ' — ' : ''}` +
+                            `${Number(sh.share_pct)}% share of ${money(price)}`,
+            owner_id:       sh.owner_id,
+            origin:         seller?.origin ?? null,
+          }))
+        : [{
+            animal_id:      animalId,
+            sale_date:      when,
+            buyer:          str(payload.buyer),
+            gross_proceeds: price,
+            notes:          str(payload.notes),
+            owner_id:       seller?.owner_id ?? null,
+            origin:         seller?.origin ?? null,
+          }]
+
+      const { error: saleErr } = await db(ctx).from('sales').insert(rows)
       moneyNote = saleErr
         ? ` The ${money(price)} did NOT save (${saleErr.message}) — it has to go in under Sales.`
-        : ` ${money(price)} recorded against it in Sales.`
+        : rows.length > 1
+          ? ` ${money(price)} recorded in Sales, split across ${rows.length} owners.`
+          : ` ${money(price)} recorded against it in Sales.`
     }
 
     // ── Off the pasture ─────────────────────────────────────────────────────
@@ -1564,6 +1593,38 @@ const recordCalving: WriteAction = {
 
       if (calfErr) return { error: calfErr.message }
       calfId = (calf as { id: string }).id
+
+      // A calf out of a co-owned cow is co-owned the same way. Grant's call:
+      // the split carries down. Without this the calf would land wholly on
+      // whoever is in the dam's owner_id and the other owner's half of her
+      // increase would quietly vanish.
+      const { data: damShares } = await supabase
+        .from('animal_shares')
+        .select('owner_id, share_pct')
+        .eq('animal_id', damId)
+        .is('effective_to', null)
+
+      const inherited = (damShares ?? []) as Array<{ owner_id: string; share_pct: number }>
+      if (inherited.length > 1) {
+        const { error: shareErr } = await supabase.from('animal_shares').insert(
+          inherited.map(sh => ({
+            animal_id:      calfId as string,
+            owner_id:       sh.owner_id,
+            share_pct:      sh.share_pct,
+            effective_from: payload.event_date as string,
+            notes:          'Inherited from the dam at calving.',
+          })),
+        )
+        // The calf exists either way; a missing share is a correction, not a
+        // reason to lose the calving.
+        if (shareErr) {
+          return {
+            error:
+              `Calf #${calfTag} is on the books, but her shares did not copy from the dam ` +
+              `(${shareErr.message}). She reads as wholly one owner's until that is set.`,
+          }
+        }
+      }
     }
 
     const { data, error } = await supabase.from('reproduction_events').insert({
@@ -2946,6 +3007,172 @@ const draftQuarterlyInvoice: WriteAction = {
  * billing time, because an animal can change hands while it is standing on
  * somebody's grass. Whose it was THEN is what the invoice needs.
  */
+/**
+ * Who owns an animal, when more than one person does.
+ *
+ * A show heifer bought 50/50, a bull syndicated between neighbours. The split
+ * drives her grazing fee, her share of the hay, her own vet bills, which
+ * portals she shows on and how her sale is divided, so it is set here rather
+ * than left to a note somebody has to remember.
+ *
+ * Shares are DATED. Setting a new split closes the old one the day before,
+ * which is what stops a quarter that has been billed from changing underneath
+ * an invoice somebody has paid.
+ */
+const setOwnership: WriteAction = {
+  name: 'set_ownership',
+  tier: 'operations',
+  description:
+    "Record that an animal is owned by more than one person, or change the split. " +
+    "Use for 'that show heifer is half mine and half Doug's'. Give each owner and their " +
+    'percentage; they must come to 100. Pass a single owner at 100 to put her back under one name. ' +
+    'The split decides her grazing fee, her share of herd costs, her own vet bills, whose portal ' +
+    'she appears on, and how a sale of her is divided.',
+  input: {
+    tag:           TAG,
+    ear_tag_color: COLOR,
+    shares: {
+      type: 'array',
+      description: 'Each owner and their percentage. Must total 100.',
+      items: {
+        type: 'object',
+        properties: {
+          owner:   S('Owner name as the rancher says it.'),
+          percent: N('Their share, 0-100.'),
+        },
+        required: ['owner', 'percent'],
+      },
+    },
+    effective_from: D('The day the split starts. Defaults to today.'),
+    notes:          S('Anything worth keeping with it.'),
+  },
+  required: ['tag', 'shares'],
+
+  async prepare(input, ctx) {
+    const found = await resolveAnimal(str(input.tag) ?? '', str(input.ear_tag_color))
+    if ('error' in found) return { error: found.error }
+    const animal = found.animal
+
+    const when = input.effective_from == null ? ctx.today : input.effective_from
+    if (!isDate(when)) return { error: `"${input.effective_from}" is not a date I can use.` }
+
+    const raw = Array.isArray(input.shares) ? input.shares as Array<Record<string, unknown>> : []
+    if (raw.length === 0) return { error: 'Who owns her, and what share each?' }
+
+    const resolved: Array<{ owner_id: string; name: string; pct: number }> = []
+    for (const r of raw) {
+      const who = await resolveOwner(str(r.owner) ?? '')
+      if ('error' in who) return { error: who.error }
+      const pct = num(r.percent)
+      if (pct === null || pct <= 0 || pct > 100) {
+        return { error: `"${r.percent}" is not a share I can use for ${who.name}. Give a number over 0 and up to 100.` }
+      }
+      if (resolved.some(x => x.owner_id === who.id)) {
+        return { error: `${who.name} is in that list twice.` }
+      }
+      resolved.push({ owner_id: who.id, name: who.name, pct })
+    }
+
+    const total = resolved.reduce((t, r) => t + r.pct, 0)
+    if (Math.abs(total - 100) > 0.001) {
+      return {
+        error: `Those shares come to ${total}%, not 100%. ` +
+               resolved.map(r => `${r.name} ${r.pct}%`).join(', ') + '.',
+      }
+    }
+
+    // Already recorded exactly this way is a repeated instruction, not a change.
+    const supabase = createAdminClient()
+    const { data: liveRows } = await supabase
+      .from('animal_shares')
+      .select('owner_id, share_pct')
+      .eq('animal_id', animal.id)
+      .is('effective_to', null)
+
+    const live = (liveRows ?? []) as Array<{ owner_id: string; share_pct: number }>
+    const same =
+      live.length === resolved.length &&
+      resolved.every(r => live.some(l => l.owner_id === r.owner_id && Math.abs(Number(l.share_pct) - r.pct) < 0.001))
+    if (same) return { error: `${label(animal)} is already recorded that way. Nothing to change.` }
+
+    const sole = resolved.length === 1
+    return {
+      summary:
+        `${label(animal)} — ${resolved.map(r => `${r.name} ${r.pct}%`).join(', ')}, from ${when}` +
+        (sole ? ' (back under one owner)' : '') +
+        (live.length ? `. Replaces: ${live.length} share${live.length === 1 ? '' : 's'} on file.` : ''),
+      payload: {
+        animal_id: animal.id, label: label(animal), effective_from: when,
+        notes: str(input.notes), sole,
+        shares: resolved,
+      },
+    }
+  },
+
+  async execute(payload, ctx) {
+    const animalId = payload.animal_id as string
+    if (!isUuid(animalId)) return { error: 'That animal reference is not valid' }
+    if (!isDate(payload.effective_from)) return { error: 'A split needs a real date' }
+
+    const shares = Array.isArray(payload.shares)
+      ? payload.shares as Array<{ owner_id: string; name: string; pct: number }>
+      : []
+    if (shares.length === 0) return { error: 'There are no shares in that to record' }
+    for (const sh of shares) {
+      if (!isUuid(sh.owner_id)) return { error: 'That owner reference is not valid' }
+    }
+
+    const from = payload.effective_from as string
+    const supabase = db(ctx)
+
+    // The old split ends the day before the new one starts, so the two never
+    // overlap and a billed quarter keeps the split it was billed on.
+    const dayBefore = new Date(`${from}T00:00:00Z`)
+    dayBefore.setUTCDate(dayBefore.getUTCDate() - 1)
+    const closeOn = dayBefore.toISOString().slice(0, 10)
+
+    const { error: closeErr } = await supabase
+      .from('animal_shares')
+      .update({ effective_to: closeOn })
+      .eq('animal_id', animalId)
+      .is('effective_to', null)
+    if (closeErr) return { error: closeErr.message }
+
+    // One owner at 100% is "back under one name": the animal's own owner_id is
+    // set and no share rows are left, which is the ordinary state every other
+    // animal is in.
+    if (payload.sole === true) {
+      const { error: ownErr } = await supabase
+        .from('animals').update({ owner_id: shares[0].owner_id }).eq('id', animalId)
+      if (ownErr) return { error: ownErr.message }
+      return {
+        confirmation: `${str(payload.label)} is wholly ${shares[0].name}'s from ${from}.`,
+        table: 'animals',
+        rowId: animalId,
+      }
+    }
+
+    const { error: insErr } = await supabase.from('animal_shares').insert(
+      shares.map(sh => ({
+        animal_id:      animalId,
+        owner_id:       sh.owner_id,
+        share_pct:      sh.pct,
+        effective_from: from,
+        notes:          str(payload.notes),
+      })),
+    )
+    if (insErr) return { error: insErr.message }
+
+    return {
+      confirmation:
+        `${str(payload.label)} — ${shares.map(sh => `${sh.name} ${sh.pct}%`).join(', ')}, from ${from}. ` +
+        'Her grazing fee, her share of herd costs and her own bills all divide that way from now on.',
+      table: 'animal_shares',
+      rowId: null,
+    }
+  },
+}
+
 const recordGrazing: WriteAction = {
   name: 'record_grazing',
   tier: 'operations',
@@ -3395,7 +3622,7 @@ export const WRITE_ACTIONS: readonly WriteAction[] = [
   // Reproduction
   recordBreeding, recordPregCheck, recordPregChecks, recordCalving, updateCalving, recordWeaning,
   // Grazing — what the quarterly bill is built from
-  recordGrazing, moveGrazing, endGrazing, createLease,
+  recordGrazing, moveGrazing, endGrazing, createLease, setOwnership,
   // The tank
   addStraws, recordTankService,
   // Day to day
