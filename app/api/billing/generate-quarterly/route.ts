@@ -8,6 +8,13 @@ import { fmtDate } from '@/lib/format'
 import { grazingForQuarter } from '@/lib/lease-calculations'
 import { buildExpenseSections, invoiceTotal, type LineItem } from '@/lib/invoice-line-items'
 
+/** Last day of the quarter a date falls in. Grazing lines are keyed by first day. */
+function quarterEndOf(start: string): string {
+  const d = new Date(`${start}T00:00:00Z`)
+  const end = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 3, 0))
+  return end.toISOString().slice(0, 10)
+}
+
 export async function POST(req: NextRequest) {
   const body = await req.json()
   const {
@@ -107,6 +114,7 @@ export async function POST(req: NextRequest) {
         quantity:    billableUnits,
         unit_price:  monthlyRate,
         amount:      Math.round(billableUnits * Number(monthlyRate) * 3 * 100) / 100,
+        grazing_for: bStart,
       })
     }
 
@@ -122,6 +130,141 @@ export async function POST(req: NextRequest) {
         quantity:   part.months,
         unit_price: Number(monthlyRate),
         amount:     part.amount,
+        grazing_for: bStart,
+        weaned_calf: part.label,
+      })
+    }
+  }
+
+  // ── Weaning catch-up ─────────────────────────────────────────────────────────
+  //
+  // Grazing is billed a quarter AHEAD, so the fee is set on the quarter's first
+  // day — before anybody knows which calves will come off their dams inside it.
+  // Weanings are recorded weeks later. Doug's Q4 2026 went out on 1 October at
+  // six flat units; three of his calves were weaned on the 19th and recorded in
+  // December, so 2.41 months of three head grazed uncharged.
+  //
+  // This charges EXACTLY those calves and nothing else. It deliberately does
+  // not re-audit the quarter's head count: cattle change hands, and recomputing
+  // Q3 2026 against today's herd would bill Doug for seven head that were
+  // Andy's at the time — a $750 charge out of thin air. A calf is picked up
+  // only if it was weaned inside a quarter already billed, it belonged to this
+  // owner ON THE DAY IT WAS WEANED, and no line anywhere already names it
+  // against that quarter.
+  const catchUpLines: LineItem[] = []
+  if (!expenses_only && Number(monthlyRate) > 0) {
+    const { data: priorRows } = await supabase
+      .from('invoices')
+      .select('line_items')
+      .eq('owner_id', owner_id)
+      .neq('status', 'void')
+
+    const prior = (priorRows ?? []) as unknown as Array<{ line_items: unknown }>
+
+    // Quarters this owner has been billed grazing for, and the calves already
+    // charged against each — whether in-quarter or by an earlier catch-up.
+    const billedQuarters = new Set<string>()
+    const chargedCalves  = new Map<string, Set<string>>()
+    for (const inv of prior) {
+      const lines = Array.isArray(inv.line_items) ? (inv.line_items as LineItem[]) : []
+      for (const l of lines) {
+        if (!l.grazing_for) continue
+        billedQuarters.add(l.grazing_for)
+        if (l.weaned_calf) {
+          const set = chargedCalves.get(l.grazing_for) ?? new Set<string>()
+          set.add(l.weaned_calf)
+          chargedCalves.set(l.grazing_for, set)
+        }
+      }
+    }
+
+    const finished = [...billedQuarters].filter(q => q < bStart).sort()
+
+    for (const qStart of finished) {
+      const qEnd = quarterEndOf(qStart)
+
+      // Calves weaned inside this quarter, with who owned them on the day —
+      // read off the grazing assignment covering that date, which is the same
+      // record the expense split trusts, falling back to the animal itself.
+      const { data: weanedRows } = await supabase
+        .from('animals')
+        .select('id, tag_number, ear_tag_color, owner_id, dam_id, sex, weaning_date')
+        .eq('sex', 'calf')
+        .gt('weaning_date', qStart)
+        .lte('weaning_date', qEnd)
+
+      const weaned = (weanedRows ?? []) as unknown as Array<{
+        id: string; tag_number: string | null; ear_tag_color: string | null
+        owner_id: string | null; dam_id: string | null; sex: string | null; weaning_date: string
+      }>
+      if (weaned.length === 0) continue
+
+      const { data: holdRows } = await supabase
+        .from('grazing_assignments')
+        .select('animal_id, owner_id, start_date, end_date')
+        .in('animal_id', weaned.map(w => w.id))
+
+      const holds = (holdRows ?? []) as unknown as Array<{
+        animal_id: string; owner_id: string | null; start_date: string; end_date: string | null
+      }>
+
+      const ownerOnDay = (calfId: string, day: string, fallback: string | null) => {
+        const hit = holds.find(h =>
+          h.animal_id === calfId && h.start_date <= day && (h.end_date === null || h.end_date >= day))
+        return hit?.owner_id ?? fallback
+      }
+
+      const mine = weaned.filter(w => ownerOnDay(w.id, w.weaning_date, w.owner_id) === owner_id)
+      if (mine.length === 0) continue
+
+      const already = chargedCalves.get(qStart) ?? new Set<string>()
+      const labelOf = (w: typeof mine[number]) =>
+        `#${w.tag_number}${w.ear_tag_color ? ` ${w.ear_tag_color}` : ''}`
+
+      const owing = mine.filter(w => !already.has(labelOf(w)))
+      if (owing.length === 0) continue
+
+      // Priced by the same function the invoice uses, over that quarter, so a
+      // catch-up and an in-quarter part charge cannot come to different money.
+      const priced = grazingForQuarter(
+        owing.map(w => ({
+          id: w.id, sex: w.sex, weaning_date: w.weaning_date, dam_id: w.dam_id,
+          label: labelOf(w),
+        })),
+        Number(monthlyRate),
+        qStart,
+        qEnd,
+        // These are calves on their own, without their dams in the list. They
+        // were on a dam -- that is the whole reason they were billed as a pair
+        // and now need settling.
+        { assumeOnDam: true },
+      )
+
+      for (const part of priced.partCharges) {
+        catchUpLines.push({
+          description:
+            `Weaned calf on ${fmtDate(part.weanedOn)}, grazing prorated from ` +
+            `${fmtDate(part.weanedOn)} to ${fmtDate(qEnd)}. ${part.label}`,
+          quantity:    part.months,
+          unit_price:  Number(monthlyRate),
+          amount:      part.amount,
+          grazing_for: qStart,
+          weaned_calf: part.label,
+        })
+      }
+    }
+
+    if (catchUpLines.length > 0) {
+      lineItems.push({
+        description: 'WEANING CATCH UP',
+        quantity: null, unit_price: null, amount: 0, is_header: true,
+      })
+      lineItems.push(...catchUpLines)
+      lineItems.push({
+        description: 'Subtotal',
+        quantity: null, unit_price: null,
+        amount: Math.round(catchUpLines.reduce((t, l) => t + l.amount, 0) * 100) / 100,
+        is_subtotal: true,
       })
     }
   }

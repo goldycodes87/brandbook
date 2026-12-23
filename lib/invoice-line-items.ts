@@ -17,6 +17,21 @@ export type LineItem = {
   share_note?: string
   expense_type?: string
   is_whole_herd?: boolean
+  /**
+   * A grazing line, and which quarter's grazing it pays for — "2026-10-01" for
+   * Q4 2026. A catch-up line appears on a LATER invoice than the quarter it
+   * settles, so without this there is no way to ask "how much of Q4's grazing
+   * has this owner now been billed", and the next invoice would catch up the
+   * same calves again.
+   */
+  grazing_for?: string
+  /**
+   * The calf a part-quarter grazing charge is for, e.g. "#38 Yellow". Present
+   * on both the in-quarter part charge and the later catch-up, and it is what
+   * stops a calf being charged twice: a catch-up is raised only for calves
+   * with no line already naming them against that quarter.
+   */
+  weaned_calf?: string
 }
 
 /**

@@ -148,6 +148,14 @@ export function grazingForQuarter(
   rate: number,
   quarterStart: string,
   quarterEnd: string,
+  /**
+   * `assumeOnDam` prices a list of calves on their own, without their dams in
+   * it. Normally a calf only counts as a pair calf when its dam is in the same
+   * list — that is how a calf whose dam belongs to somebody else avoids pairing
+   * with her. The weaning catch-up passes just the calves it is settling, and
+   * without this they would each read as a full head for the whole quarter.
+   */
+  opts?: { assumeOnDam?: boolean },
 ): {
   fullUnits: number
   pairCalves: number
@@ -169,7 +177,7 @@ export function grazingForQuarter(
 
   for (const a of animals) {
     const isCalf   = a.sex?.toLowerCase() === 'calf'
-    const onDam    = Boolean(a.dam_id && ids.has(a.dam_id))
+    const onDam    = opts?.assumeOnDam ? true : Boolean(a.dam_id && ids.has(a.dam_id))
     const weaned   = a.weaning_date
 
     // Still on a dam this owner holds for the whole quarter: bills with her.
