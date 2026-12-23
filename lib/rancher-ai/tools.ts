@@ -4,7 +4,7 @@ import { buildAllocationReport } from '@/lib/expense-allocation-report'
 import { asAnimalSex, asAnimalStatus } from '@/lib/db-enums'
 import { WRITE_ACTIONS, toolSpecFor } from '@/lib/rancher-ai/write-actions'
 import { GESTATION_DAYS, CALVING_LEAD_DAYS } from '@/lib/preg-check-followup'
-import { countBillableUnits } from '@/lib/lease-calculations'
+import { grazingForQuarter as quarterGrazingFee } from '@/lib/lease-calculations'
 import {
   adjustEpd, AB_TRAITS, TRAIT_LABEL, TRAIT_COLUMN,
   TABLE_EDITION, TABLE_SOURCE, TABLE_URL, type AbTrait,
@@ -499,24 +499,45 @@ async function grazingForQuarter(
 
   const { data: herd } = await supabase
     .from('animals')
-    .select('id, sex, weaning_date, dam_id')
+    .select('id, sex, weaning_date, dam_id, tag_number, ear_tag_color')
     .eq('owner_id', owner.id)
     .eq('status', 'active')
 
-  const { units, pairCalves, head } = countBillableUnits(
-    (herd ?? []) as Array<{ id: string; sex: string | null; weaning_date: string | null; dam_id: string | null }>,
-  )
+  const animals = ((herd ?? []) as Array<{
+    id: string; sex: string | null; weaning_date: string | null; dam_id: string | null
+    tag_number: string | null; ear_tag_color: string | null
+  }>).map(a => ({ ...a, label: `#${a.tag_number}${a.ear_tag_color ? ` ${a.ear_tag_color}` : ''}` }))
+
+  // The same function the invoice generator uses, over the same quarter, so
+  // this figure and the invoice cannot disagree.
+  const { start, end } = quarterBounds(quarter, year)
+  const q = quarterGrazingFee(animals, rate, start, end)
 
   return {
     for_period:  period,
     status:      'not billed yet',
     rate:        `${money(rate)}/head/month`,
-    would_be:    money(units * rate * 3),
-    head_count:  units === head
-      ? `${head} head`
-      : `${units} billable units (${head} head, ${pairCalves} pair calf${pairCalves === 1 ? '' : 's'} billing with their dams)`,
-    why: `No invoice has been raised carrying ${period} grazing. At today's head count it would be ${money(units * rate * 3)}.`,
+    would_be:    money(q.total),
+    head_count:  q.fullUnits === q.head
+      ? `${q.head} head`
+      : `${q.fullUnits} full units of ${q.head} head` +
+        (q.pairCalves ? `, ${q.pairCalves} pair calf${q.pairCalves === 1 ? '' : 's'} billing with their dams` : '') +
+        (q.partCharges.length ? `, ${q.partCharges.length} weaned part-way through` : ''),
+    // A calf weaned inside the quarter is charged from the day it came off its
+    // dam, so the part charge is shown rather than hidden in a head count.
+    part_quarter: q.partCharges.length
+      ? q.partCharges.map(p => `${p.label} weaned ${p.weanedOn} — ${p.months} of 3 months, ${money(p.amount)}`)
+      : undefined,
+    why: `No invoice has been raised carrying ${period} grazing. At today's head count it would be ${money(q.total)}.`,
   }
+}
+
+/** Calendar bounds of a quarter, as the invoice generator reckons them. */
+function quarterBounds(quarter: number, year: number): { start: string; end: string } {
+  const startMonth = (quarter - 1) * 3
+  const start = new Date(Date.UTC(year, startMonth, 1))
+  const end   = new Date(Date.UTC(year, startMonth + 3, 0))
+  return { start: start.toISOString().slice(0, 10), end: end.toISOString().slice(0, 10) }
 }
 
 const ownerBill: RancherTool = {

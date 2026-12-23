@@ -5,7 +5,7 @@ import { createAdminClient } from '@/lib/supabase/admin'
 import { loadQuarterAllocations, quarterRange, type ExpenseMeta } from '@/lib/expense-allocation-data'
 import type { Allocation } from '@/lib/expense-allocation'
 import { fmtDate } from '@/lib/format'
-import { countBillableUnits } from '@/lib/lease-calculations'
+import { grazingForQuarter } from '@/lib/lease-calculations'
 import { buildExpenseSections, invoiceTotal, type LineItem } from '@/lib/invoice-line-items'
 
 export async function POST(req: NextRequest) {
@@ -59,18 +59,18 @@ export async function POST(req: NextRequest) {
   // ── Step 3: Fetch active owner animals ───────────────────────────────────────
   const { data: ownerAnimalsAll } = await supabase
     .from('animals')
-    .select('id, sex, weaning_date, dam_id')
+    .select('id, sex, weaning_date, dam_id, tag_number, ear_tag_color')
     .eq('owner_id', owner_id)
     .eq('status', 'active')
 
-  type OwnerAnimal = { id: string; sex: string | null; weaning_date: string | null; dam_id: string | null }
-  const ownerAnimalsFull = (ownerAnimalsAll ?? []) as unknown as OwnerAnimal[]
-
-  // countBillableUnits is shared with the AI tools, so "what Doug owes for
-  // grazing" cannot be one number here and another when he asks.
-  const { units: billableUnits, pairCalves: billingPairCalfCount } =
-    countBillableUnits(ownerAnimalsFull)
-  const quarterlyGrazing = billableUnits * monthlyRate * 3
+  type OwnerAnimal = {
+    id: string; sex: string | null; weaning_date: string | null; dam_id: string | null
+    tag_number: string | null; ear_tag_color: string | null
+  }
+  const ownerAnimalsFull = ((ownerAnimalsAll ?? []) as unknown as OwnerAnimal[]).map(a => ({
+    ...a,
+    label: `#${a.tag_number}${a.ear_tag_color ? ` ${a.ear_tag_color}` : ''}`,
+  }))
 
   const sexBreakdown: Record<string, number> = {}
   for (const a of ownerAnimalsFull) {
@@ -83,22 +83,47 @@ export async function POST(req: NextRequest) {
   const bStartLabel = fmtDate(bStart)
   const bEndLabel   = fmtDate(bEnd)
 
+  // The fee, with a calf weaned inside this quarter charged only from the day
+  // it came off its dam. grazingForQuarter is shared with the AI tools, so what
+  // Doug owes cannot read one way here and another when he asks.
+  const grazing = grazingForQuarter(ownerAnimalsFull, Number(monthlyRate) || 0, bStart, bEnd)
+  const billableUnits        = grazing.fullUnits
+  const billingPairCalfCount = grazing.pairCalves
+  const quarterlyGrazing     = grazing.total
+
   const lineItems: LineItem[] = []
 
   // An owner who is leaving still owes for the quarter that has finished, but
   // must not be charged grazing for one they will not be here for. Without
   // this the generator bills head count as it stands today, which for a man
   // selling out is exactly the wrong number.
-  if (!expenses_only && billableUnits > 0 && monthlyRate > 0) {
-    const pairNote = billingPairCalfCount > 0
-      ? ` (${billingPairCalfCount} pair calf${billingPairCalfCount > 1 ? 's' : ''} counted as 1 unit with dam)`
-      : ''
-    lineItems.push({
-      description: `Grazing Per Head/Month (Q${billing_quarter} ${2000 + billing_year} — ${bStartLabel} – ${bEndLabel})${pairNote}`,
-      quantity:    billableUnits,
-      unit_price:  monthlyRate,
-      amount:      Math.round(quarterlyGrazing * 100) / 100,
-    })
+  if (!expenses_only && monthlyRate > 0 && (billableUnits > 0 || grazing.partCharges.length > 0)) {
+    if (billableUnits > 0) {
+      const pairNote = billingPairCalfCount > 0
+        ? ` (${billingPairCalfCount} pair calf${billingPairCalfCount > 1 ? 's' : ''} counted as 1 unit with dam)`
+        : ''
+      lineItems.push({
+        description: `Grazing Per Head/Month (Q${billing_quarter} ${2000 + billing_year} — ${bStartLabel} – ${bEndLabel})${pairNote}`,
+        quantity:    billableUnits,
+        unit_price:  monthlyRate,
+        amount:      Math.round(billableUnits * Number(monthlyRate) * 3 * 100) / 100,
+      })
+    }
+
+    // A calf weaned inside the quarter gets its own line, naming the animal and
+    // the day it came off. Folding it into the head count would leave a line
+    // whose quantity times unit price does not equal its amount, on a bill the
+    // owner is going to check.
+    for (const part of grazing.partCharges) {
+      lineItems.push({
+        description:
+          `Grazing Per Head/Month — ${part.label}, weaned ${fmtDate(part.weanedOn)} ` +
+          `(${part.months} of 3 months)`,
+        quantity:   part.months,
+        unit_price: Number(monthlyRate),
+        amount:     part.amount,
+      })
+    }
   }
 
   // ── Step 5: Expense quarter — every owner's share, computed once ─────────────

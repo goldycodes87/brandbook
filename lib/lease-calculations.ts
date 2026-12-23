@@ -116,6 +116,88 @@ export function countBillableUnits(
   return { units: animals.length - pairCalves, pairCalves, head: animals.length }
 }
 
+export interface BillableAnimal {
+  id: string
+  sex: string | null
+  weaning_date: string | null
+  dam_id: string | null
+  /** For the invoice line, so a part charge names the animal it is for. */
+  label?: string
+}
+
+/**
+ * The grazing fee for one quarter, with a calf weaned part-way through charged
+ * only from the day it was weaned.
+ *
+ * countBillableUnits answers "how many units are there today", which is the
+ * right question on the day an invoice is raised and the wrong one for a
+ * quarter a calf was weaned inside. Doug's Q4 2026 was billed six units on
+ * 1 October; three of his calves came off their dams on the 19th and nothing
+ * charged for the remaining ten weeks of the quarter, because a pair calf is
+ * either free for the whole quarter or billed for the whole quarter and there
+ * was nothing in between.
+ *
+ * A calf weaned mid-quarter is returned as its own part charge rather than
+ * folded into the head count, because quantity × unit price has to equal the
+ * amount on a line somebody is going to check. Months are the billing unit, so
+ * the part is expressed in months of the quarter, rounded to the cent at the
+ * end.
+ */
+export function grazingForQuarter(
+  animals: BillableAnimal[],
+  rate: number,
+  quarterStart: string,
+  quarterEnd: string,
+): {
+  fullUnits: number
+  pairCalves: number
+  head: number
+  partCharges: Array<{ label: string; weanedOn: string; months: number; amount: number }>
+  total: number
+} {
+  const ids = new Set(animals.map(a => a.id))
+  const dayMs = 86_400_000
+  const qStart = new Date(`${quarterStart}T00:00:00Z`).getTime()
+  const qEnd   = new Date(`${quarterEnd}T00:00:00Z`).getTime()
+  // Inclusive of both ends, so a 92-day quarter reads as 92 days and three
+  // months of fee spread across exactly those days.
+  const quarterDays = Math.round((qEnd - qStart) / dayMs) + 1
+
+  let fullUnits = 0
+  let pairCalves = 0
+  const partCharges: Array<{ label: string; weanedOn: string; months: number; amount: number }> = []
+
+  for (const a of animals) {
+    const isCalf   = a.sex?.toLowerCase() === 'calf'
+    const onDam    = Boolean(a.dam_id && ids.has(a.dam_id))
+    const weaned   = a.weaning_date
+
+    // Still on a dam this owner holds for the whole quarter: bills with her.
+    if (isCalf && onDam && (!weaned || weaned > quarterEnd)) { pairCalves++; continue }
+
+    // Weaned inside the quarter: charged from that day to the quarter's end.
+    if (isCalf && onDam && weaned && weaned > quarterStart && weaned <= quarterEnd) {
+      const from = new Date(`${weaned}T00:00:00Z`).getTime()
+      const days = Math.round((qEnd - from) / dayMs) + 1
+      const months = (days / quarterDays) * 3
+      partCharges.push({
+        label: a.label ?? a.id,
+        weanedOn: weaned,
+        months: Math.round(months * 100) / 100,
+        amount: Math.round(months * rate * 100) / 100,
+      })
+      continue
+    }
+
+    fullUnits++
+  }
+
+  const total =
+    Math.round((fullUnits * rate * 3 + partCharges.reduce((s, p) => s + p.amount, 0)) * 100) / 100
+
+  return { fullUnits, pairCalves, head: animals.length, partCharges, total }
+}
+
 export function getRateLabel(
   rateType: string | null,
   lease: {
