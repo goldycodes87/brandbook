@@ -188,8 +188,10 @@ export async function buildOwnerPurchases(ownerId: string): Promise<PurchaseRow[
         cost:   share > 0 && cow.purchase_price != null
           ? Math.round(Number(cow.purchase_price) * share * 100) / 100 : null,
         seller: share > 0 ? cow.vendor : null,
-        description: describe(cow, Boolean(calf)) +
-          (share <= 0 ? ', part share' : share < 1 ? `, ${pct}% share` : ''),
+        // The share goes first: the PDF cuts a long description short, and half
+        // a price with nothing to say it is half looks like a wrong one.
+        description: (share <= 0 ? 'Part of ' : share < 1 ? `${pct}% of ` : '') +
+          describe(cow, Boolean(calf)),
         tag: calf ? `${cow.tag_number} & ${calf.tag_number}` : cow.tag_number,
         source: 'outside',
       }
