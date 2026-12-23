@@ -52,12 +52,23 @@ export interface PurchaseRow {
 export async function buildOwnerPurchases(ownerId: string): Promise<PurchaseRow[]> {
   const supabase = createAdminClient()
 
+  // A co-owned animal carries one name in animals.owner_id and may be bought by
+  // both. Going by that column alone left Doug's half of a $6,000 heifer off
+  // his purchases, and off his annual report with them.
+  const sharedRes = await supabase
+    .from('animal_shares').select('animal_id').eq('owner_id', ownerId)
+  if (sharedRes.error) throw new Error(sharedRes.error.message)
+  const sharedIds = [...new Set(((sharedRes.data ?? []) as Array<{ animal_id: string }>).map(r => r.animal_id))]
+
+  const herd = supabase
+    .from('animals')
+    .select('id, owner_id, tag_number, name, sex, breed, ear_tag_color, purchase_date, purchase_price, vendor, origin, purchased_as_pair, pair_animal_id')
+    .order('tag_number', { ascending: true })
+
   const [animalsRes, transfersRes] = await Promise.all([
-    supabase
-      .from('animals')
-      .select('id, tag_number, name, sex, breed, ear_tag_color, purchase_date, purchase_price, vendor, origin, purchased_as_pair, pair_animal_id')
-      .eq('owner_id', ownerId)
-      .order('tag_number', { ascending: true }),
+    sharedIds.length
+      ? herd.or(`owner_id.eq.${ownerId},id.in.(${sharedIds.join(',')})`)
+      : herd.eq('owner_id', ownerId),
     supabase
       .from('calf_transfers')
       .select('animal_id, from_owner_id, transfer_date, fmv_at_transfer')
@@ -69,7 +80,7 @@ export async function buildOwnerPurchases(ownerId: string): Promise<PurchaseRow[
   if (transfersRes.error) throw new Error(transfersRes.error.message)
 
   type Animal = {
-    id: string; tag_number: string; name: string | null; sex: string | null
+    id: string; owner_id: string | null; tag_number: string; name: string | null; sex: string | null
     breed: string | null; ear_tag_color: string | null
     purchase_date: string | null; purchase_price: number | null; vendor: string | null
     origin: string | null; purchased_as_pair: boolean | null; pair_animal_id: string | null
@@ -82,6 +93,34 @@ export async function buildOwnerPurchases(ownerId: string): Promise<PurchaseRow[
   const animals   = (animalsRes.data ?? []) as Animal[]
   const transfers = (transfersRes.data ?? []) as Transfer[]
   const byId      = new Map(animals.map(a => [a.id, a]))
+
+  const sharesRes = animals.length
+    ? await supabase
+        .from('animal_shares')
+        .select('animal_id, owner_id, share_pct, effective_from, effective_to')
+        .in('animal_id', animals.map(a => a.id))
+    : { data: [], error: null }
+  if (sharesRes.error) throw new Error(sharesRes.error.message)
+  const shareRows = (sharesRes.data ?? []) as Array<{
+    animal_id: string; owner_id: string; share_pct: number; effective_from: string; effective_to: string | null
+  }>
+
+  /**
+   * How much of an outside purchase was this owner's: the share he held the day
+   * it was bought. Zero when he came in later, which makes the price on the
+   * animal somebody else's.
+   */
+  const boughtShare = (a: Animal): number => {
+    const all = shareRows.filter(s => s.animal_id === a.id)
+    if (all.length === 0) return 1
+    const on = a.purchase_date ?? all.map(s => s.effective_from).sort()[0]
+    const live = all.filter(s => s.effective_from <= on && (!s.effective_to || s.effective_to >= on))
+    const whole = live.reduce((t, s) => t + Number(s.share_pct), 0)
+    if (whole <= 0) return a.owner_id === ownerId ? 1 : 0
+    return live.filter(s => s.owner_id === ownerId).reduce((t, s) => t + Number(s.share_pct), 0) / whole
+  }
+  const joinedLater = (a: Animal) =>
+    shareRows.filter(s => s.animal_id === a.id && s.owner_id === ownerId).map(s => s.effective_from).sort()[0] ?? null
 
   // Who they bought from, by name.
   const sellerIds = [...new Set(transfers.map(t => t.from_owner_id).filter((x): x is string => Boolean(x)))]
@@ -138,13 +177,19 @@ export async function buildOwnerPurchases(ownerId: string): Promise<PurchaseRow[
         source: 'transfer',
       }
     } else if (cow.purchase_price != null || cow.purchase_date != null || cow.vendor) {
-      // Bought from outside by this owner — an auction, a neighbour.
+      // Bought from outside by this owner — an auction, a neighbour. A
+      // co-owner's row is his part of the price, and says so. If he bought in
+      // after the animal was here, what he paid for his part is not recorded.
+      const share = boughtShare(cow)
+      const pct = Math.round(share * 1000) / 10
       row = {
         animal_ids: calf ? [cow.id, calf.id] : [cow.id],
-        date:   cow.purchase_date,
-        cost:   cow.purchase_price != null ? Number(cow.purchase_price) : null,
-        seller: cow.vendor,
-        description: describe(cow, Boolean(calf)),
+        date:   share > 0 ? cow.purchase_date : joinedLater(cow),
+        cost:   share > 0 && cow.purchase_price != null
+          ? Math.round(Number(cow.purchase_price) * share * 100) / 100 : null,
+        seller: share > 0 ? cow.vendor : null,
+        description: describe(cow, Boolean(calf)) +
+          (share <= 0 ? ', part share' : share < 1 ? `, ${pct}% share` : ''),
         tag: calf ? `${cow.tag_number} & ${calf.tag_number}` : cow.tag_number,
         source: 'outside',
       }

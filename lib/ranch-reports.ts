@@ -68,12 +68,13 @@ export interface ReportInvoice {
   period_start: string | null; period_end: string | null
   total_amount: number | null; paid_amount: number | null; paid_at: string | null
   status: string | null; line_items: LineItem[] | null
+  payment_method: string | null; payment_reference: string | null
 }
 
 async function loadInvoices(supabase: DB, ownerId?: string): Promise<ReportInvoice[]> {
   let q = supabase
     .from('invoices')
-    .select('id, owner_id, invoice_number, period_start, period_end, total_amount, paid_amount, paid_at, status, line_items')
+    .select('id, owner_id, invoice_number, period_start, period_end, total_amount, paid_amount, paid_at, status, line_items, payment_method, payment_reference')
     .order('period_start')
   if (ownerId) q = q.eq('owner_id', ownerId)
   return must<ReportInvoice>(await q)
@@ -90,6 +91,17 @@ const paidYear = (i: ReportInvoice) =>
   i.paid_at
     ? Number(new Date(i.paid_at).toLocaleDateString('en-CA', { timeZone: RANCH_TZ }).slice(0, 4))
     : i.status === 'paid' ? Number((i.period_start ?? '').slice(0, 4)) : null
+
+/**
+ * Issued invoices for a year-end report, each in one year only: the year it was
+ * paid, or the year of its grazing period while it is still owed. Schedule F
+ * goes by the payment too, so an invoice paid in December for the first quarter
+ * is on both or on neither.
+ */
+export async function invoicesOfYear(supabase: DB, ownerId: string, year: number): Promise<ReportInvoice[]> {
+  return (await loadInvoices(supabase, ownerId)).filter(i =>
+    isIssued(i) && (paid(i) > 0 ? paidYear(i) === year : forYear(i, year)))
+}
 
 /** What an invoice was made of. The parts always add back to its total. */
 function invoiceParts(invs: ReportInvoice[]) {
@@ -127,9 +139,10 @@ interface Transfer {
   animal_id: string | null; from_owner_id: string | null; to_owner_id: string | null
   transfer_type: string | null; transfer_date: string | null; fmv_at_transfer: number | null
 }
-interface Sale {
+export interface Sale {
   animal_id: string; owner_id: string | null; sale_date: string
   gross_proceeds: number | null; origin: string | null
+  buyer: string | null; destination: string | null
 }
 const tag = (a: Animal | undefined) =>
   a ? `#${a.tag_number}${a.ear_tag_color ? ` ${a.ear_tag_color}` : ''}` : 'an unknown animal'
@@ -169,7 +182,7 @@ type Herd = Awaited<ReturnType<typeof loadHerd>>
 async function ownerSales(supabase: DB, herd: Herd, ownerId: string, year: number): Promise<Sale[]> {
   const rows = must<Sale>(await supabase
     .from('sales')
-    .select('animal_id, owner_id, sale_date, gross_proceeds, origin')
+    .select('animal_id, owner_id, sale_date, gross_proceeds, origin, buyer, destination')
     .gte('sale_date', `${year}-01-01`).lte('sale_date', `${year}-12-31`))
   return rows.filter(s => {
     if (s.owner_id) return s.owner_id === ownerId
@@ -435,7 +448,7 @@ export async function herdFigures(supabase: DB, year: number) {
   const from = `${year}-01-01`, to = `${year}-12-31`
   const [herd, salesRes, reproRes, healthRes] = await Promise.all([
     loadHerd(supabase),
-    supabase.from('sales').select('animal_id, owner_id, sale_date, gross_proceeds, origin').gte('sale_date', from).lte('sale_date', to),
+    supabase.from('sales').select('animal_id, owner_id, sale_date, gross_proceeds, origin, buyer, destination').gte('sale_date', from).lte('sale_date', to),
     supabase.from('reproduction_events').select('animal_id, calf_id, event_date, event_type, preg_check_result, weaning_weight_lbs, conception_method').gte('event_date', from).lte('event_date', to).limit(5000),
     supabase.from('health_events').select('event_type').gte('event_date', from).lte('event_date', to).limit(5000),
   ])
@@ -533,13 +546,13 @@ function herdSections(f: Awaited<ReturnType<typeof herdFigures>>): ReportSection
 
 // ─── Owner summary ───────────────────────────────────────────────────────────
 
-async function ownerSummary(supabase: DB, ownerId: string, year: number): Promise<{ name: string; sections: ReportSection[] }> {
-  const owner = await loadOwner(supabase, ownerId)
-  const self = !!owner.is_self
-  const [herd, invs] = await Promise.all([loadHerd(supabase), loadInvoices(supabase, ownerId)])
-  const sales = await ownerSales(supabase, herd, ownerId, year)
+/**
+ * One owner's herd today, and what was born, died and sold in a year. Co-owned
+ * animals are his too, with the part he holds.
+ */
+export async function ownerYear(supabase: DB, ownerId: string, year: number, loaded?: Herd) {
+  const herd = loaded ?? await loadHerd(supabase)
   const inYear = (d: string | null) => !!d && d.slice(0, 4) === String(year)
-
   const active = herd.animals.filter(a => a.status === 'active')
   const today = new Date().toLocaleDateString('en-CA', { timeZone: RANCH_TZ })
   const shares = await loadShares(supabase, active.map(a => a.id), today)
@@ -547,14 +560,24 @@ async function ownerSummary(supabase: DB, ownerId: string, year: number): Promis
     .map(a => ({ a, share: shareOf(a.id, a.owner_id ?? herd.self, shares, ownerId) }))
     .filter(x => x.share > 0)
     .sort((x, y) => (x.a.tag_number ?? '').localeCompare(y.a.tag_number ?? '', undefined, { numeric: true }))
-  const partHeld = held.filter(x => x.share < 1)
-
+  // Whoever owned the cow that day. A calf bought at her side was not born to
+  // the man who bought the pair.
   const calves = herd.animals.filter(c => {
     const dam = c.dam_id ? herd.byId.get(c.dam_id) : undefined
     return inYear(c.dob) && dam && herd.ownerOn(dam, c.dob!) === ownerId
-  }).length
+  })
   const deaths = herd.animals.filter(a =>
-    a.status === 'deceased' && inYear(a.disposition_date) && herd.ownerOn(a, a.disposition_date!) === ownerId).length
+    a.status === 'deceased' && inYear(a.disposition_date) && herd.ownerOn(a, a.disposition_date!) === ownerId)
+  const sales = await ownerSales(supabase, herd, ownerId, year)
+  return { held, calves, deaths, sales, tagOf: (id: string) => tag(herd.byId.get(id)) }
+}
+
+async function ownerSummary(supabase: DB, ownerId: string, year: number): Promise<{ name: string; sections: ReportSection[] }> {
+  const owner = await loadOwner(supabase, ownerId)
+  const self = !!owner.is_self
+  const [herd, invs] = await Promise.all([loadHerd(supabase), loadInvoices(supabase, ownerId)])
+  const { held, calves, deaths, sales } = await ownerYear(supabase, ownerId, year, herd)
+  const partHeld = held.filter(x => x.share < 1)
 
   const issued = invs.filter(i => isIssued(i) && forYear(i, year))
   const parts = invoiceParts(issued)
@@ -569,8 +592,8 @@ async function ownerSummary(supabase: DB, ownerId: string, year: number): Promis
       { label: 'Year', value: String(year) },
       { label: 'Contact', value: [owner.email, owner.phone].filter(Boolean).join(' · ') || '—' },
       { label: 'Active herd (today)', value: `${held.length} head${partHeld.length ? `, ${partHeld.length} of them co-owned` : ''}` },
-      { label: 'Calves born', value: nn(calves) },
-      { label: 'Deaths', value: nn(deaths) },
+      { label: 'Calves born', value: nn(calves.length) },
+      { label: 'Deaths', value: nn(deaths.length) },
     ], notes: ['Calves count for whoever owned the cow on the day they were born.'] },
     { heading: `Sales — ${year}`, rows: [
       { label: 'Animals sold', value: nn(new Set(sales.map(s => s.animal_id)).size) },

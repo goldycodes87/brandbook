@@ -890,11 +890,17 @@ export default function OwnerPortalPage({ params }: { params: Promise<{ token: s
   // Annual report
   const [selectedYear, setSelectedYear] = useState(new Date().getFullYear())
   const [reportLoading, setReportLoading] = useState(false)
+  const [reportLink, setReportLink] = useState<{ year: number; url: string } | null>(null)
+  const [reportError, setReportError] = useState('')
 
   // Expenses
   const nowQ = Math.ceil((new Date().getMonth() + 1) / 3)
   const [allocQuarter, setAllocQuarter] = useState(nowQ)
   const [allocYear, setAllocYear] = useState(new Date().getFullYear() % 100)
+  // Separate from `alloc`, which is always this quarter: the home screen reads
+  // it, and choosing Q2 down here must not change THIS QUARTER up there.
+  const [picked, setPicked] = useState<AllocationReport | null>(null)
+  const [pickedError, setPickedError] = useState(false)
 
   // Load messages on messages tab
   const loadMessages = useCallback(async () => {
@@ -956,6 +962,19 @@ export default function OwnerPortalPage({ params }: { params: Promise<{ token: s
       .catch(() => { setValid(false); setLoading(false) })
   }, [token])
 
+  // The quarter and year buttons used to change colour and nothing else, so
+  // every quarter read as the current one.
+  useEffect(() => {
+    if (!valid || tab !== 'more') return
+    let off = false
+    setPicked(null); setPickedError(false)
+    fetch(`/api/portals/owner/allocations?year=${allocYear}&quarter=${allocQuarter}`)
+      .then(r => r.json())
+      .then(d => { if (off) return; if (d.error) setPickedError(true); else setPicked(d) })
+      .catch(() => { if (!off) setPickedError(true) })
+    return () => { off = true }
+  }, [valid, tab, allocQuarter, allocYear])
+
   useEffect(() => {
     if (!valid || tab !== 'messages') return
     loadMessages()
@@ -990,19 +1009,29 @@ export default function OwnerPortalPage({ params }: { params: Promise<{ token: s
   }
 
   const handleGenerateReport = async () => {
-    setReportLoading(true)
+    const year = selectedYear
+    setReportLoading(true); setReportError(''); setReportLink(null)
     try {
       const res = await fetch('/api/portals/owner/annual-report', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ year: selectedYear }),
+        body: JSON.stringify({ year }),
       })
       const data = await res.json()
-      if (data.pdf_url) {
-        window.open(data.pdf_url, '_blank')
+      if (!data.pdf_url) {
+        setReportError('That report did not come through. Try again, or ask the ranch for it.')
+      } else {
+        // The file keeps its name each time, so the stamp stops a phone showing
+        // the copy it saved last time. The link stays on screen because an
+        // iPhone blocks a window opened after a wait.
+        const url = `${data.pdf_url}?v=${Date.now()}`
+        setReportLink({ year, url })
+        window.open(url, '_blank')
         const settleRes = await fetch('/api/portals/owner/settlement').then(r => r.json())
         setSettlements(settleRes.data ?? [])
       }
+    } catch {
+      setReportError('That report did not come through. Check your connection and try again.')
     } finally {
       setReportLoading(false)
     }
@@ -1040,6 +1069,25 @@ export default function OwnerPortalPage({ params }: { params: Promise<{ token: s
   const totalInvested = animals.reduce((sum, _) => sum, 0) // rough placeholder; full sum via cost-basis
   const unpaidInvoices = invoices.filter(i => i.status !== 'paid')
   const pendingTotal = alloc?.totals.pending ?? 0
+
+  // Every year he has been billed for, not just this one: the accountant asks
+  // in the spring for the year before.
+  const thisYear = new Date().getFullYear()
+  const reportYears = [...new Set([
+    thisYear,
+    ...settlements.map(s => s.settlement_year),
+    ...invoices.map(i => Number((i.period_start ?? '').slice(0, 4))),
+  ])].filter(y => y >= 2000 && y <= thisYear).sort((a, b) => b - a)
+  const yearPicker = (
+    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', margin: '8px 0' }}>
+      {reportYears.map(y => (
+        <button key={y} type="button" onClick={() => setSelectedYear(y)}
+          style={{ ...chipBtn, ...(selectedYear === y ? chipActive : {}) }}>
+          {y}
+        </button>
+      ))}
+    </div>
+  )
 
   /**
    * How a person counts cattle: pairs, not rows.
@@ -1464,6 +1512,7 @@ export default function OwnerPortalPage({ params }: { params: Promise<{ token: s
             {/* ── Schedule F ──────────────────────────────────────────
                 For his accountant, from the same figures the ranch uses. */}
             <MoreSection title="FOR MY ACCOUNTANT">
+              {yearPicker}
               <ScheduleFReport year={selectedYear} />
             </MoreSection>
 
@@ -1476,20 +1525,10 @@ export default function OwnerPortalPage({ params }: { params: Promise<{ token: s
 
             <MoreSection title="ANNUAL REPORT">
               {(() => {
-                const years = settlements.length > 0
-                  ? [...new Set(settlements.map(s => s.settlement_year))].sort((a, b) => b - a)
-                  : [new Date().getFullYear()]
                 const yearSettlement = settlements.find(s => s.settlement_year === selectedYear) ?? null
                 return (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                    <div style={{ display: 'flex', gap: 8 }}>
-                      {years.map(y => (
-                        <button key={y} type="button" onClick={() => setSelectedYear(y)}
-                          style={{ ...chipBtn, ...(selectedYear === y ? chipActive : {}) }}>
-                          {y}
-                        </button>
-                      ))}
-                    </div>
+                    {yearPicker}
                     {yearSettlement?.pdf_url ? (
                       <a href={yearSettlement.pdf_url} target="_blank" rel="noopener noreferrer"
                         style={{ ...submitBtn, display: 'block', textAlign: 'center', textDecoration: 'none' }}>
@@ -1500,6 +1539,15 @@ export default function OwnerPortalPage({ params }: { params: Promise<{ token: s
                         style={{ ...submitBtn, opacity: reportLoading ? 0.6 : 1 }}>
                         {reportLoading ? 'GENERATING…' : `GENERATE ${selectedYear} REPORT`}
                       </button>
+                    )}
+                    {reportLink?.year === selectedYear && (
+                      <a href={reportLink.url} target="_blank" rel="noopener noreferrer"
+                        style={{ fontSize: 13, color: 'var(--brass)', fontWeight: 600, textAlign: 'center' }}>
+                        Your {selectedYear} report is ready. Open it
+                      </a>
+                    )}
+                    {reportError && (
+                      <p style={{ fontSize: 13, color: 'var(--warning-fg)' }}>{reportError}</p>
                     )}
                   </div>
                 )
@@ -1523,9 +1571,15 @@ export default function OwnerPortalPage({ params }: { params: Promise<{ token: s
                   })}
                 </select>
               </div>
-              {alloc && (
+              {pickedError && (
+                <p style={{ fontSize: 13, color: 'var(--warning-fg)' }}>Could not load that quarter. Try again.</p>
+              )}
+              {!picked && !pickedError && (
+                <p style={{ fontSize: 13, color: 'var(--text-muted)' }}>Loading…</p>
+              )}
+              {picked && (
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8 }}>
-                  {[['PENDING', alloc.totals.pending, '#d97706'], ['INVOICED', alloc.totals.invoiced, 'var(--text)'], ['PAID', alloc.totals.paid, '#22c55e']] .map(([label, value, color]) => (
+                  {[['PENDING', picked.totals.pending, '#d97706'], ['INVOICED', picked.totals.invoiced, 'var(--text)'], ['PAID', picked.totals.paid, '#22c55e']] .map(([label, value, color]) => (
                     <div key={label as string} style={{ padding: '10px', borderRadius: 10, background: 'var(--surface-2)', border: '1px solid var(--border)', textAlign: 'center' }}>
                       <p style={{ fontSize: 9, fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.06em', marginBottom: 4 }}>{label}</p>
                       <p style={{ fontSize: 13, fontWeight: 700, color: color as string }}>{fmtMoney(value as number)}</p>

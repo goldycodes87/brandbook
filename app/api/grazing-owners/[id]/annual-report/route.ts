@@ -5,6 +5,7 @@ import { createAdminClient } from '@/lib/supabase/admin'
 import { uploadToR2 } from '@/lib/r2'
 import { generateReportPdfBuffer, type ReportSection } from '@/lib/generate-invoice-pdf'
 import { buildOwnerPurchases } from '@/lib/owner-purchases'
+import { invoicesOfYear, ownerYear } from '@/lib/ranch-reports'
 import { fmtDate, fmtMoneyDecimals } from '@/lib/format'
 
 type Params = { params: Promise<{ id: string }> }
@@ -31,66 +32,29 @@ async function buildReportData(id: string, year: number) {
     .limit(1)
     .maybeSingle()
 
-  // Current herd — animals owned, active
-  const { data: currentHerd } = await supabase
-    .from('animals')
-    .select('id, tag_number, name, sex, calf_sex, breed, dob, ear_tag_color, status')
-    .eq('owner_id', id)
-    .eq('status', 'active')
-    .order('tag_number')
+  // His herd, calves, deaths and sales, by the same rules as the owner summary
+  // the ranch runs. This used to go by animals.owner_id alone, which left out
+  // co-owned animals, and counted calves bought at a cow's side as born to him.
+  const { held, calves, deaths: died, sales, tagOf } = await ownerYear(supabase, id, year)
 
-  // Dam IDs for this owner (to find calves)
-  const { data: damRows } = await supabase
-    .from('animals')
-    .select('id')
-    .eq('owner_id', id)
-    .in('sex', ['cow', 'heifer'])
+  type AnimalRow = { id: string; tag_number: string; name: string | null; sex: string | null; calf_sex: string | null; breed: string | null; dob: string | null; birth_weight_lbs: number | null; ear_tag_color: string | null; status: string | null; disposition: string | null; disposition_date: string | null; cause_of_death: string | null }
+  const wanted = [...new Set([...held.map(h => h.a.id), ...calves.map(c => c.id), ...died.map(d => d.id)])]
+  const detailRes = wanted.length
+    ? await supabase
+        .from('animals')
+        .select('id, tag_number, name, sex, calf_sex, breed, dob, birth_weight_lbs, ear_tag_color, status, disposition, disposition_date, cause_of_death')
+        .in('id', wanted)
+    : { data: [], error: null }
+  if (detailRes.error) throw new Error(detailRes.error.message)
+  const detail = new Map(((detailRes.data ?? []) as unknown as AnimalRow[]).map(a => [a.id, a]))
+  const rowsFor = (ids: string[]) => ids.map(x => detail.get(x)).filter((x): x is AnimalRow => !!x)
 
-  const damIds = (damRows ?? []).map((r: { id: string }) => r.id)
-
-  // Calves born this year from owner's dams
-  type CalfRow = { id: string; tag_number: string; name: string | null; sex: string | null; calf_sex: string | null; dob: string | null; birth_weight_lbs: number | null; ear_tag_color: string | null; dam_id: string | null; sire_id: string | null; sire_library_id: string | null; status: string | null; disposition: string | null; disposition_date: string | null }
-  let calvesBorn: CalfRow[] = []
-  if (damIds.length > 0) {
-    const { data } = await supabase
-      .from('animals')
-      .select('id, tag_number, name, sex, calf_sex, dob, birth_weight_lbs, ear_tag_color, dam_id, sire_id, sire_library_id, status, disposition, disposition_date')
-      .in('dam_id', damIds)
-      .gte('dob', yearStart)
-      .lte('dob', yearEnd)
-      .order('dob')
-    calvesBorn = (data ?? []) as unknown as CalfRow[]
-  }
-
-  // Deaths this year (owner's animals that died)
-  const { data: deaths } = await supabase
-    .from('animals')
-    .select('id, tag_number, name, sex, dob, disposition_date, cause_of_death')
-    .eq('owner_id', id)
-    .eq('status', 'deceased')
-    .gte('disposition_date', yearStart)
-    .lte('disposition_date', yearEnd)
-
-  // Sales this year — must join through animal owner
-  // First get all animal IDs that were/are owned by this owner
-  const { data: ownerAnimals } = await supabase
-    .from('animals')
-    .select('id')
-    .eq('owner_id', id)
-
-  const ownerAnimalIds = (ownerAnimals ?? []).map((a: { id: string }) => a.id)
-
-  let sales: Array<{ id: string; animal_id: string; sale_date: string; buyer: string | null; destination: string | null; gross_proceeds: number | null; sale_weight_lbs: number | null }> = []
-  if (ownerAnimalIds.length > 0) {
-    const { data } = await supabase
-      .from('sales')
-      .select('id, animal_id, sale_date, buyer, destination, gross_proceeds, sale_weight_lbs')
-      .in('animal_id', ownerAnimalIds)
-      .gte('sale_date', yearStart)
-      .lte('sale_date', yearEnd)
-      .order('sale_date', { ascending: false })
-    sales = data ?? []
-  }
+  const currentHerd = held.flatMap(h => {
+    const a = detail.get(h.a.id)
+    return a ? [{ ...a, share: h.share }] : []
+  })
+  const calvesBorn = rowsFor(calves.map(c => c.id)).sort((a, b) => (a.dob ?? '').localeCompare(b.dob ?? ''))
+  const deaths = rowsFor(died.map(d => d.id))
 
   // Cattle that left this owner's hands by transfer — the operator's calf
   // share, or a sale to another owner on the same lease. Both land in
@@ -141,19 +105,14 @@ async function buildReportData(id: string, year: number) {
     .limit(1)
     .maybeSingle()
 
-  // Invoices for this year.
-  //
-  // line_items comes along because it is the only place the make-up of an
-  // invoice is recorded — expense_allocations is not written by this billing
-  // path — and a year-end report that shows a total with nothing behind it is
+  // Issued invoices for this year, line_items included: the only place the
+  // make-up of an invoice is recorded, and a total with nothing behind it is
   // the report an owner rings up about.
-  const { data: invoices } = await supabase
-    .from('invoices')
-    .select('id, invoice_number, period_start, period_end, total_amount, status, pdf_url, paid_amount, paid_at, payment_method, payment_reference, line_items')
-    .eq('owner_id', id)
-    .gte('period_start', yearStart)
-    .lte('period_end', yearEnd)
-    .order('period_start', { ascending: false })
+  //
+  // An invoice counts in the year it was paid, the same as Schedule F. Going by
+  // the grazing period put one paid in December for the first quarter into next
+  // year's report and this year's tax return.
+  const invoices = (await invoicesOfYear(supabase, id, year)).reverse()
 
   // Livestock bought this year. Same rules as the owner's own purchases
   // screen, because it is the same question asked from the other side of the
@@ -184,12 +143,9 @@ async function buildReportData(id: string, year: number) {
   )
   const netProceeds = grossSales - saleFees
 
-  // A draft was never issued and a void was taken back. Counting either as
-  // money the owner owes is how a year-end report ends up arguing with the
-  // invoices it was built from.
-  const billable = (invoices ?? []).filter(
-    (inv: { status: string | null }) => inv.status === 'sent' || inv.status === 'paid' || inv.status === 'approved',
-  )
+  // invoicesOfYear has already left out drafts and voids: money nobody was
+  // asked for, or was told not to pay.
+  const billable = invoices
   const grazingFees = billable.reduce((s, inv) => s + (inv.total_amount ?? 0), 0)
 
   // What was actually settled. paid_amount is the record when it is there;
@@ -209,25 +165,26 @@ async function buildReportData(id: string, year: number) {
   const moneyOut = purchasesTotal + grazingFees
 
   const deathLossPct = calvesBorn.length > 0
-    ? (deaths ?? []).length / calvesBorn.length * 100
+    ? deaths.length / calvesBorn.length * 100
     : 0
 
   return {
     owner,
     contract,
     year,
-    current_herd:  currentHerd  ?? [],
+    current_herd:  currentHerd,
     calves_born:   calvesBorn,
-    deaths:        deaths        ?? [],
-    sales,
+    deaths,
+    sales:         sales.map(x => ({ ...x, tag: tagOf(x.animal_id) })),
     transfers:     transfers     ?? [],
     settlement:    settlement    ?? null,
-    invoices:      invoices      ?? [],
+    invoices,
     purchases,
     summary: {
-      total_animals:   (currentHerd ?? []).length,
+      total_animals:   currentHerd.length,
+      co_owned:        currentHerd.filter(a => a.share < 1).length,
       calves_born:     calvesBorn.length,
-      deaths:          (deaths ?? []).length,
+      deaths:          deaths.length,
       death_loss_pct:  Math.round(deathLossPct * 10) / 10,
       gross_sales:     grossSales,
       sale_fees:       Math.round(saleFees * 100) / 100,
@@ -285,6 +242,10 @@ export async function generateAnnualReportPdf(id: string, year: number) {
   const money = (n: number | null | undefined) =>
     n == null ? '—' : (n < 0 ? `-${fmtMoneyDecimals(-n)}` : fmtMoneyDecimals(n))
   const day = (d: string | null | undefined) => (d ? fmtDate(d) : '—')
+  // A payment is stored as a moment. The ranch's own calendar decides the day,
+  // or one made on New Year's Eve prints as January.
+  const paidOn = (d: string | null | undefined) =>
+    d ? fmtDate(new Date(d).toLocaleDateString('en-CA', { timeZone: 'America/Denver' })) : '—'
 
   const grazingTotal      = summary.grazing_fees
   const saleFees          = summary.sale_fees
@@ -294,10 +255,10 @@ export async function generateAnnualReportPdf(id: string, year: number) {
   const balanceLabel      = balanceDueToOp > 0 ? 'Balance due to the ranch' : 'Balance due to you'
   const balanceAmount     = balanceDueToOp > 0 ? balanceDueToOp : balanceDueToOwner
 
-  type Herd     = { tag_number: string; sex?: string | null; breed?: string | null; dob?: string | null; status?: string | null }
-  type Calf     = { tag_number: string; calf_sex?: string | null; dob?: string | null; birth_weight_lbs?: number | null; status?: string | null; disposition?: string | null }
-  type Death    = { tag_number: string; disposition_date?: string | null; cause_of_death?: string | null }
-  type Sale     = { animal_id: string; sale_date: string; buyer?: string | null; destination?: string | null; gross_proceeds?: number | null }
+  type Herd     = { tag_number: string; sex?: string | null; breed?: string | null; dob?: string | null; status?: string | null; ear_tag_color?: string | null; share: number }
+  type Calf     = { tag_number: string; ear_tag_color?: string | null; calf_sex?: string | null; dob?: string | null; birth_weight_lbs?: number | null; status?: string | null; disposition?: string | null }
+  type Death    = { tag_number: string; ear_tag_color?: string | null; disposition_date?: string | null; cause_of_death?: string | null }
+  type Sale     = { tag: string; sale_date: string; buyer?: string | null; destination?: string | null; gross_proceeds?: number | null }
   type LineItem = { description?: string | null; amount?: number | null; expense_type?: string | null; grazing_for?: string | null; is_header?: boolean | null; is_subtotal?: boolean | null }
   type Inv      = {
     invoice_number?: string | null; period_start?: string | null; period_end?: string | null
@@ -312,6 +273,10 @@ export async function generateAnnualReportPdf(id: string, year: number) {
   }
   type Purchase = { date: string | null; description: string; tag: string; cost: number | null; seller: string | null }
 
+  // Two animals can wear one number in different colours. Doug has a #45 of each.
+  const tagged = (a: { tag_number: string; ear_tag_color?: string | null }) =>
+    `#${a.tag_number}${a.ear_tag_color ? ` ${a.ear_tag_color}` : ''}`
+
   const sections: ReportSection[] = []
 
   // ── The year in figures ───────────────────────────────────────────────────
@@ -320,7 +285,7 @@ export async function generateAnnualReportPdf(id: string, year: number) {
     rows: [
       { label: 'Owner',            value: ownerName },
       { label: 'Ranch',            value: ranchName },
-      { label: 'Head at year end', value: String(summary.total_animals) },
+      { label: 'Head at year end', value: `${summary.total_animals}${summary.co_owned ? `, ${summary.co_owned} of them co-owned` : ''}` },
       { label: 'Calves born',      value: String(summary.calves_born) },
       { label: 'Deaths',           value: `${summary.deaths}  (${deathLossPct}% — ${deathLossLabel} bears it)` },
     ],
@@ -334,7 +299,7 @@ export async function generateAnnualReportPdf(id: string, year: number) {
   // make-up of these figures, never an addition to them.
   const purchaseRows = purchases as Purchase[]
   const invs         = invoices  as Inv[]
-  const billable     = invs.filter(i => i.status === 'sent' || i.status === 'paid' || i.status === 'approved')
+  const billable     = invs
 
   const transfersOut = transfers as TransferOut[]
 
@@ -360,6 +325,7 @@ export async function generateAnnualReportPdf(id: string, year: number) {
       { label: '   of which paid',           value: money(summary.invoices_paid + summary.purchases_total) },
       { label: '   still outstanding',       value: money(summary.invoices_open) },
     ],
+    notes: ['A ranch invoice counts in the year it was paid, whichever months it covers. One still owed counts in the year of its grazing period.'],
   })
 
   sections.push({
@@ -497,7 +463,7 @@ export async function generateAnnualReportPdf(id: string, year: number) {
         align:   ['left', 'left', 'left', 'left', 'right'],
         rows: [
           ...paidInvs.map(i => [
-            i.paid_at ? fmtDate(i.paid_at.slice(0, 10)) : '—',
+            paidOn(i.paid_at),
             i.invoice_number ?? '—',
             i.payment_method ?? '—',
             i.payment_reference ?? '—',
@@ -550,9 +516,9 @@ export async function generateAnnualReportPdf(id: string, year: number) {
       heading: `HERD AT YEAR END — ${herd.length} HEAD`,
       rows: [],
       table: {
-        columns: ['Tag', 'Sex', 'Breed', 'Born', 'Status'],
-        align:   ['left', 'left', 'left', 'left', 'left'],
-        rows: herd.map(a => [`#${a.tag_number}`, a.sex ?? '—', a.breed ?? '—', day(a.dob), a.status ?? '—']),
+        columns: ['Tag', 'Sex', 'Breed', 'Born', 'Your share'],
+        align:   ['left', 'left', 'left', 'left', 'right'],
+        rows: herd.map(a => [tagged(a), a.sex ?? '—', a.breed ?? '—', day(a.dob), a.share < 1 ? `${Math.round(a.share * 1000) / 10}%` : 'All']),
       },
     })
   }
@@ -566,7 +532,7 @@ export async function generateAnnualReportPdf(id: string, year: number) {
         columns: ['Tag', 'Sex', 'Born', 'Birth wt', 'Status'],
         align:   ['left', 'left', 'left', 'right', 'left'],
         rows: calves.map(c => [
-          `#${c.tag_number}`, c.calf_sex ?? '—', day(c.dob),
+          tagged(c), c.calf_sex ?? '—', day(c.dob),
           c.birth_weight_lbs ? `${c.birth_weight_lbs} lb` : '—',
           c.disposition ?? c.status ?? 'active',
         ]),
@@ -576,8 +542,8 @@ export async function generateAnnualReportPdf(id: string, year: number) {
 
   // ── What left ─────────────────────────────────────────────────────────────
   const departures = [
-    ...(deaths as Death[]).map(d => [`#${d.tag_number}`, day(d.disposition_date), 'Died', d.cause_of_death ?? '—', '—']),
-    ...(sales as Sale[]).map(x => [`#${x.animal_id}`, day(x.sale_date), 'Sold', x.buyer ?? x.destination ?? '—', money(x.gross_proceeds)]),
+    ...(deaths as Death[]).map(d => [tagged(d), day(d.disposition_date), 'Died', d.cause_of_death ?? '—', '—']),
+    ...(sales as Sale[]).map(x => [x.tag, day(x.sale_date), 'Sold', x.buyer ?? x.destination ?? '—', money(x.gross_proceeds)]),
   ]
   if (departures.length > 0) {
     sections.push({
@@ -592,9 +558,8 @@ export async function generateAnnualReportPdf(id: string, year: number) {
   }
 
   // ── Billing ───────────────────────────────────────────────────────────────
-  // Every invoice raised in the year, drafts and voids included, so the list
-  // matches what the owner sees in his portal. The money figures above count
-  // only the issued ones.
+  // The issued ones, which are the ones he sees in his portal. A draft is not
+  // his to see until it is sent.
   if (invs.length > 0) {
     sections.push({
       heading: 'INVOICES',
