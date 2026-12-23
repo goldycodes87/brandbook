@@ -1120,8 +1120,9 @@ const purchaseReport: RancherTool = {
   spec: {
     name: 'purchase_report',
     description:
-      "What an owner's cattle cost and where they came from: date bought, who from, price, and " +
-      "for an animal that came from another owner here, the value it transferred at. " +
+      "What an owner paid for the cattle he holds and where they came from: date bought, who from, " +
+      "price. An animal bought from another owner here shows that owner as the seller and what THIS " +
+      "owner paid, with what it cost before that kept separate. " +
       "Use for 'what has Doug bought', 'what did we pay for his cows', 'give me a buyer's report " +
       "for P&L'. Totals what was spent. Omit the owner for the whole herd.",
     input_schema: {
@@ -1169,13 +1170,13 @@ const purchaseReport: RancherTool = {
     let q = supabase
       .from('animals')
       .select('id, tag_number, ear_tag_color, name, sex, breed, status, owner_id, ' +
-              'origin, purchase_date, purchase_price, vendor, fmv_at_transfer')
-      .order('purchase_date', { ascending: false, nullsFirst: false })
+              'origin, purchase_date, purchase_price, vendor, purchased_as_pair, dam_id')
+      .order('tag_number', { ascending: true })
       .limit(300)
 
     if (ownerId) {
       q = sharedIds.length
-        ? q.or(`owner_id.eq.${ownerId},id.in.(${sharedIds.join(',')})`)
+        ? q.or(`owner_id.eq.${ownerId},id.in.(${sharedIds.join(',')})${ownerIsRanch ? ',owner_id.is.null' : ''}`)
         : (ownerIsRanch ? q.or(`owner_id.is.null,owner_id.eq.${ownerId}`) : q.eq('owner_id', ownerId))
     }
     if (str(input.status)) {
@@ -1190,18 +1191,61 @@ const purchaseReport: RancherTool = {
       id: string; tag_number: string | null; ear_tag_color: string | null; name: string | null
       sex: string | null; breed: string | null; status: string | null; owner_id: string | null
       origin: string | null; purchase_date: string | null; purchase_price: number | null
-      vendor: string | null; fmv_at_transfer: number | null
+      vendor: string | null; purchased_as_pair: boolean | null; dam_id: string | null
     }
     let rows = (data ?? []) as unknown as Row[]
+    const byId = new Map(rows.map(r => [r.id, r]))
+
+    // How each animal reached the owner it has NOW.
+    //
+    // purchase_price and vendor belong to whoever FIRST bought the animal, and
+    // they do not change when it is sold on inside the ranch. Totalling them
+    // reported Doug as having paid $14,100: that was largely what Andy had paid
+    // Ben Perez, and it left out the $15,000 Doug paid Andy.
+    type Transfer = {
+      animal_id: string | null; from_owner_id: string | null; to_owner_id: string | null
+      transfer_type: string | null; transfer_date: string | null; fmv_at_transfer: number | null
+    }
+    const arrivedBy = new Map<string, Transfer>()
+    if (rows.length) {
+      const { data: tr, error: trErr } = await supabase
+        .from('calf_transfers')
+        .select('animal_id, from_owner_id, to_owner_id, transfer_type, transfer_date, fmv_at_transfer')
+        .in('animal_id', rows.map(r => r.id))
+        .order('transfer_date', { ascending: false })
+        .order('created_at', { ascending: false })
+      // Not swallowed: without these the figures are the wrong owner's.
+      if (trErr) return { error: trErr.message }
+
+      // A null owner is the ranch, on the transfer and on the animal alike.
+      const nameOf = (id: string | null) => (id ? labels.byId.get(id) ?? id : labels.ranch)
+      for (const t of (tr ?? []) as Transfer[]) {
+        const animal = t.animal_id ? byId.get(t.animal_id) : undefined
+        if (!animal || arrivedBy.has(animal.id)) continue
+        if (nameOf(t.to_owner_id) === nameOf(animal.owner_id)) arrivedBy.set(animal.id, t)
+      }
+    }
+
+    const acquiredOn = (r: Row) => {
+      const t = arrivedBy.get(r.id)
+      return t ? t.transfer_date : r.purchase_date
+    }
 
     if (range) {
-      rows = rows.filter(r => r.purchase_date && r.purchase_date >= range!.start && r.purchase_date <= range!.end)
+      rows = rows.filter(r => {
+        const on = acquiredOn(r)
+        return !!on && on >= range!.start && on <= range!.end
+      })
     }
+    rows.sort((a, b) => (acquiredOn(b) ?? '').localeCompare(acquiredOn(a) ?? ''))
 
     // Shares, so a half-owned animal reports what THIS owner's half cost.
     const shares = ownerId ? await loadShares(supabase, rows.map(r => r.id), ctx.today) : new Map()
 
+    const tagOf = (r: Row) => `#${r.tag_number}${r.ear_tag_color ? ` ${r.ear_tag_color}` : ''}`
+
     let spent = 0
+    const unpriced: string[] = []
     const animals = rows.map(r => {
       const mine = shares.get(r.id)
       const whole = mine?.reduce((t: number, x: { pct: number }) => t + x.pct, 0) ?? 0
@@ -1209,12 +1253,47 @@ const purchaseReport: RancherTool = {
         ? (mine.find((x: { owner_id: string }) => x.owner_id === ownerId)?.pct ?? 0) / whole
         : 1
 
-      const price = r.purchase_price != null ? Number(r.purchase_price) : null
+      const t = arrivedBy.get(r.id)
+      // Only a sale is money paid. A calf taken as a share of the crop, or one
+      // given, carries a value that nobody handed over.
+      // The animal page writes 'purchase'; the September 2026 rows say 'sale'.
+      const sold = t?.transfer_type === 'sale' || t?.transfer_type === 'purchase'
+      const bought = t
+        ? sold
+        : r.origin === 'purchased' ||
+          (r.origin !== 'home_raised' && (r.purchase_price != null || !!r.vendor || !!r.purchase_date))
+
+      const value = t
+        ? (t.fmv_at_transfer != null ? Number(t.fmv_at_transfer) : null)
+        : (r.purchase_price != null ? Number(r.purchase_price) : null)
+      const price = bought ? value : null
       const theirs = price != null ? Math.round(price * held * 100) / 100 : null
       if (theirs != null) spent += theirs
 
+      const on = acquiredOn(r)
+      const from = t
+        ? (t.from_owner_id ? labels.byId.get(t.from_owner_id) ?? 'unknown owner' : labels.ranch)
+        : r.vendor
+
+      // A calf with no price that came with its dam, on the same day and the
+      // same way, is not a gap. Said as what the records show, not as a claim
+      // that the dam's price covered it.
+      const dam = r.dam_id ? byId.get(r.dam_id) : undefined
+      const damT = dam ? arrivedBy.get(dam.id) : undefined
+      const withDam = !!dam && bought && price == null && !!on && acquiredOn(dam) === on &&
+        (t ? damT?.from_owner_id === t.from_owner_id : !!r.purchased_as_pair && !damT)
+
+      const gaps = bought
+        ? [
+            price == null && !withDam ? 'price' : null,
+            !on ? 'date bought' : null,
+            !from ? 'who from' : null,
+          ].filter(Boolean)
+        : []
+      if (bought && price == null) unpriced.push(tagOf(r))
+
       return {
-        tag: `#${r.tag_number}${r.ear_tag_color ? ` ${r.ear_tag_color}` : ''}`,
+        tag: tagOf(r),
         name: r.name || null,
         sex: r.sex,
         breed: r.breed,
@@ -1222,24 +1301,28 @@ const purchaseReport: RancherTool = {
         owner: r.owner_id ? (labels.byId.get(r.owner_id) ?? 'unknown owner') : labels.ranch,
         // Said plainly, because a blank price on a home-raised calf is not a
         // gap in the records and a blank on a purchased cow is.
-        how_acquired: r.origin === 'home_raised'
-          ? 'Born here — nothing paid'
-          : r.origin === 'purchased' ? 'Bought' : 'Not recorded',
-        bought_on: r.purchase_date,
-        bought_from: r.vendor,
+        how_acquired: t
+          ? (sold ? 'Bought from another owner here' : `Transferred, not a sale (${(t.transfer_type ?? 'type not recorded').replace(/_/g, ' ')})`)
+          : bought ? 'Bought'
+          : r.origin === 'home_raised' ? 'Born here — nothing paid' : 'Not recorded',
+        bought_on: on,
+        bought_from: from,
         price: price != null ? money(price) : null,
+        price_note: withDam ? `No price of its own; came with its dam ${tagOf(dam!)}` : undefined,
         this_owners_share_of_price: held < 1 && theirs != null
           ? `${money(theirs)} (${(held * 100).toFixed(0)}% of ${money(price!)})`
           : undefined,
-        value_at_transfer: r.fmv_at_transfer != null ? money(Number(r.fmv_at_transfer)) : undefined,
-        // Worth naming rather than leaving the reader to notice a blank.
-        missing: r.origin === 'purchased' && (price == null || !r.purchase_date || !r.vendor)
-          ? [
-              price == null ? 'price' : null,
-              !r.purchase_date ? 'date bought' : null,
-              !r.vendor ? 'who from' : null,
-            ].filter(Boolean).join(', ') + ' not recorded'
+        value_at_transfer: t && !sold && value != null ? money(value) : undefined,
+        before_this_owner: t && (r.purchase_price != null || r.vendor || r.purchase_date)
+          ? {
+              note: 'What an earlier owner paid. Not in the total.',
+              price: r.purchase_price != null ? money(Number(r.purchase_price)) : null,
+              bought_from: r.vendor,
+              bought_on: r.purchase_date,
+            }
           : undefined,
+        // Worth naming rather than leaving the reader to notice a blank.
+        missing: gaps.length ? `${gaps.join(', ')} not recorded` : undefined,
       }
     })
 
@@ -1248,12 +1331,15 @@ const purchaseReport: RancherTool = {
       period: range?.label ?? 'everything on file',
       count: animals.length,
       total_paid: money(Math.round(spent * 100) / 100),
+      total_leaves_out: unpriced.length
+        ? `${unpriced.join(', ')} — bought, with no price recorded against them`
+        : undefined,
       animals,
       note: animals.length === 0 ? 'Nothing matched that.' : undefined,
       caveat:
-        'Purchase price is what was paid to acquire the animal. An animal that came from another ' +
-        'owner here shows value_at_transfer instead, which is the figure the two of them agreed — ' +
-        'not a price paid to an outside seller.',
+        'Each price is what the CURRENT owner paid, so an animal sold from one owner here to another ' +
+        'shows that sale. before_this_owner is what it cost earlier and is never in the total. Cattle ' +
+        'this owner has since sold to another owner here are not listed.',
     }
   },
 }
