@@ -342,6 +342,8 @@ export type ReportSection = {
      */
     align?: Array<'left' | 'right'>
   }
+  /** Small print under the section, wrapped to the page. */
+  notes?: string[]
 }
 
 export async function generateReportPdfBuffer(
@@ -381,10 +383,10 @@ export async function generateReportPdfBuffer(
     // Key-value rows
     for (const row of section.rows) {
       maybeNewPage(18)
-      page.drawText(sanitize(row.label), { x: M + 8, y, size: 10, font, color: GRAY })
-      rightText(page, fontBold, sanitize(row.value), 10, PW - M, y)
+      page.drawText(sanitize(row.label), { x: M + 8, y: y - 4, size: 10, font, color: GRAY })
+      rightText(page, fontBold, sanitize(row.value), 10, PW - M - 4, y - 4)
+      page.drawLine({ start: { x: M, y: y - 9 }, end: { x: PW - M, y: y - 9 }, thickness: 0.3, color: RULE })
       y -= 16
-      page.drawLine({ start: { x: M, y }, end: { x: PW - M, y }, thickness: 0.3, color: RULE })
     }
 
     // Optional table
@@ -422,12 +424,27 @@ export async function generateReportPdfBuffer(
         page.drawLine({ start: { x: M, y: y + 1 }, end: { x: PW - M, y: y + 1 }, thickness: 0.3, color: RULE })
         tr.forEach((cell, i) => {
           if (alignOf(i) === 'left') {
-            page.drawText(sanitize(cell), { x: M + i * colW + 4, y: y - 12, size: 9, font, color: DARK })
+            // Cut to its column, or a long breed name prints over the next one.
+            let text = sanitize(cell)
+            if (textWidth(font, text, 9) > colW - 8) {
+              while (text && textWidth(font, `${text}…`, 9) > colW - 8) text = text.slice(0, -1)
+              text = `${text.trimEnd()}…`
+            }
+            page.drawText(text, { x: M + i * colW + 4, y: y - 12, size: 9, font, color: DARK })
           } else {
             rightText(page, font, sanitize(cell), 9, M + (i + 1) * colW - 4, y - 12)
           }
         })
         y -= 16
+      }
+    }
+
+    for (const note of section.notes ?? []) {
+      y -= 4
+      for (const line of wrapText(font, sanitize(note), 8.5, CW - 16)) {
+        maybeNewPage(12)
+        page.drawText(line, { x: M + 8, y: y - 8, size: 8.5, font, color: GRAY })
+        y -= 11
       }
     }
 

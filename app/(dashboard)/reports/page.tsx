@@ -187,8 +187,8 @@ export default function ReportsPage() {
           <div className="flex gap-2 bg-amber-900/20 border border-amber-700/40 rounded-lg p-3">
             <AlertTriangle className="w-4 h-4 text-amber-400 flex-shrink-0 mt-0.5" />
             <p className="text-xs text-amber-300 leading-relaxed">
-              Livestock sales income is limited until the Sale flow captures owner attribution directly.
-              Verify Line 1 & 2 figures against your sales records.
+              Ranch invoices count in the year they were paid. This is a worksheet for the owner&apos;s
+              accountant, who decides which lines the figures belong on.
             </p>
           </div>
         )}

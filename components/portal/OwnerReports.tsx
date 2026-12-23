@@ -206,6 +206,7 @@ interface ScheduleF {
   income: { line1: number; line2: number; costBasis: number; calfShareMemo: string | null }
   expenses: Array<{ line: string; label: string; total: number }>
   unmapped: Array<{ label: string; total: number }>
+  notes?: string[]
 }
 
 function Row({ label, value, muted }: { label: string; value: string; muted?: boolean }) {
@@ -290,6 +291,14 @@ export function ScheduleFReport({ year }: { year: number }) {
           <p style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 4 }}>
             Ask the ranch which line these belong on.
           </p>
+        </div>
+      )}
+
+      {(data.notes ?? []).length > 0 && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+          {(data.notes ?? []).map(n => (
+            <p key={n} style={{ fontSize: 11.5, lineHeight: 1.5, color: 'var(--text-muted)' }}>{n}</p>
+          ))}
         </div>
       )}
     </div>
