@@ -96,14 +96,24 @@ export function resolveExpenseKind(e: AllocatableExpense): ExpenseKind {
  * their own — otherwise an owner running pairs pays twice for one unit. A calf
  * only counts as a pair calf when its dam is in THIS assignment set; a calf
  * whose dam left the lease stands on its own.
+ *
+ * Judged AS OF `windowEnd`, not as of today. This used to ask only whether the
+ * calf has a weaning date at all, which made the answer depend on when you ran
+ * the report rather than on the quarter you were reporting. Recording seven
+ * weanings dated 19 October rewrote what the already-paid Q3 looked like: P&L's
+ * share of Q3 read 8.9% live against the 6.4% printed on the invoice, because
+ * three nursing calves were retroactively counted as full head for a quarter
+ * that ended before they were weaned. The money was safe — invoiced shares are
+ * frozen — but a live view contradicting paid paper is how a fortnight gets
+ * spent chasing a billing bug that was never there.
  */
-function findPairCalfIds(assignments: AllocationAssignment[]): Set<string> {
+function findPairCalfIds(assignments: AllocationAssignment[], windowEnd: string): Set<string> {
   const assignedIds = new Set(assignments.map(a => a.animal_id))
   const pairCalfIds = new Set<string>()
   for (const a of assignments) {
     if (
       a.sex?.toLowerCase() === 'calf' &&
-      !a.weaning_date &&
+      (!a.weaning_date || a.weaning_date > windowEnd) &&
       a.dam_id &&
       assignedIds.has(a.dam_id)
     ) {
@@ -111,6 +121,20 @@ function findPairCalfIds(assignments: AllocationAssignment[]): Set<string> {
     }
   }
   return pairCalfIds
+}
+
+/**
+ * The first day a calf earns animal-days of its own: the day it was weaned.
+ *
+ * A calf weaned partway through a quarter rode with its dam for the first part
+ * and stood on its own for the rest, so it is charged for the rest. Counting
+ * the whole quarter charges its owner for weeks the dam was already being
+ * charged for.
+ */
+function countFrom(a: AllocationAssignment, windowStart: string): string {
+  const weaned = a.sex?.toLowerCase() === 'calf' ? a.weaning_date : null
+  if (weaned && weaned > windowStart) return weaned
+  return windowStart
 }
 
 /**
@@ -127,13 +151,15 @@ export function computeHerdDays(input: {
 }): { byOwner: Map<OwnerKey, number>; total: number } {
   const { assignments, windowStart, windowEnd } = input
   const selfOwnerId  = input.selfOwnerId ?? null
-  const pairCalfIds  = findPairCalfIds(assignments)
+  const pairCalfIds  = findPairCalfIds(assignments, windowEnd)
   const byOwner      = new Map<OwnerKey, number>()
   let total = 0
 
   for (const a of assignments) {
     if (!input.includeCalves && pairCalfIds.has(a.animal_id)) continue
-    const days = calcOverlapDays(a.start_date, a.end_date, windowStart, windowEnd)
+    // Pro-rated from weaning: a calf weaned mid-quarter earns days only from
+    // that day, not from the start of the quarter. See countFrom.
+    const days = calcOverlapDays(a.start_date, a.end_date, countFrom(a, windowStart), windowEnd)
     if (days <= 0) continue
     const key = a.owner_id ?? selfOwnerId ?? null
     byOwner.set(key, (byOwner.get(key) ?? 0) + days)
@@ -216,7 +242,9 @@ export function computeExpenseAllocations(input: AllocationInput): AllocationRes
   // instead of two half-columns that never add up on screen.
   const ownerKeyOf = (ownerId: string | null): OwnerKey => ownerId ?? selfOwnerId ?? null
 
-  const pairCalfIds = findPairCalfIds(assignments)
+  // Judged against the quarter being split, not today. A per-expense window is
+  // applied below; this one bounds "was it still on its dam at all".
+  const pairCalfIds = findPairCalfIds(assignments, windowEnd)
 
   const allocations: Allocation[] = []
   const unallocated: AllocationResult['unallocated'] = []
@@ -262,12 +290,18 @@ export function computeExpenseAllocations(input: AllocationInput): AllocationRes
     const includeCalves = expense.include_calves ?? false
     const win = expenseWindow(expense, windowStart, windowEnd)
 
+    // A one-time cost lands on a single day, so a calf weaned after that day was
+    // still on its dam when it was incurred, whatever the quarter says.
+    const perExpensePairCalves = win.end === windowEnd
+      ? pairCalfIds
+      : findPairCalfIds(assignments, win.end)
+
     const daysByOwner = new Map<OwnerKey, number>()
     let totalDays = 0
 
     for (const a of assignments) {
-      if (!includeCalves && pairCalfIds.has(a.animal_id)) continue
-      const days = calcOverlapDays(a.start_date, a.end_date, win.start, win.end)
+      if (!includeCalves && perExpensePairCalves.has(a.animal_id)) continue
+      const days = calcOverlapDays(a.start_date, a.end_date, countFrom(a, win.start), win.end)
       if (days <= 0) continue
       const key = ownerKeyOf(a.owner_id)
       daysByOwner.set(key, (daysByOwner.get(key) ?? 0) + days)
