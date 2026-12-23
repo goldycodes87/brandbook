@@ -154,7 +154,7 @@ export async function generateInvoicePdfBuffer(invoiceId: string): Promise<Buffe
 
   const logoImg = r?.logo_url ? await fetchLogoImage(pdfDoc, r.logo_url) : null
 
-  const page = pdfDoc.addPage([PW, PH])
+  let page = pdfDoc.addPage([PW, PH])
   let y = PH - M
 
   // ── Header ─────────────────────────────────────────────────────────────────
@@ -236,17 +236,34 @@ export async function generateInvoicePdfBuffer(invoiceId: string): Promise<Buffe
   const xUp   = xDesc + COL_DESC
   const xAmt  = xUp + COL_UP
 
-  // Table header row
+  // Table header row, repeated at the top of every page the lines run onto.
   const HDR_H = 22
-  page.drawRectangle({ x: M, y: y - HDR_H, width: CW, height: HDR_H, color: RED })
-  centerText(page, fontBold, 'QTY',        8, xQty  + COL_QTY  / 2, y - 14, WHITE)
-  page.drawText('DESCRIPTION', { x: xDesc + 4, y: y - 14, size: 8, font: fontBold, color: WHITE })
-  rightText(page, fontBold, 'UNIT PRICE', 8, xUp  + COL_UP  - 4, y - 14, WHITE)
-  rightText(page, fontBold, 'TOTAL',      8, xAmt + COL_AMT - 4, y - 14, WHITE)
-  y -= HDR_H
+  const tableHeader = () => {
+    page.drawRectangle({ x: M, y: y - HDR_H, width: CW, height: HDR_H, color: RED })
+    centerText(page, fontBold, 'QTY',        8, xQty  + COL_QTY  / 2, y - 14, WHITE)
+    page.drawText('DESCRIPTION', { x: xDesc + 4, y: y - 14, size: 8, font: fontBold, color: WHITE })
+    rightText(page, fontBold, 'UNIT PRICE', 8, xUp  + COL_UP  - 4, y - 14, WHITE)
+    rightText(page, fontBold, 'TOTAL',      8, xAmt + COL_AMT - 4, y - 14, WHITE)
+    y -= HDR_H
+  }
+  tableHeader()
+
+  // One page used to be all there was, and a long bill lost its TOTAL DUE off
+  // the bottom of it.
+  const FOOT = 40
+  const room = (needed: number, lines = true) => {
+    if (y - needed >= FOOT) return
+    page = pdfDoc.addPage([PW, PH])
+    y = PH - M
+    rightText(page, font, `Inv # ${invoice.invoice_number ?? ''}, continued`, 8, PW - M, y, GRAY)
+    y -= 12
+    if (lines) tableHeader()
+  }
 
   for (const li of lineItems) {
     if (li.is_header) {
+      // With its first line, so a title is never left alone at a page's foot.
+      room(24 + 50)
       y -= 2
       page.drawRectangle({ x: M, y: y - 20, width: CW, height: 20, color: BG_GRAY })
       page.drawText(sanitize(li.description), { x: xDesc + 4, y: y - 14, size: 9, font: fontBold, color: RED })
@@ -258,6 +275,7 @@ export async function generateInvoicePdfBuffer(invoiceId: string): Promise<Buffe
     // ruled off, so the eye reads it as closing the section rather than as one
     // more charge in it.
     if (li.is_subtotal) {
+      room(24)
       const sy = y - 14
       page.drawLine({ start: { x: xDesc + COL_DESC / 2, y: y + 1 }, end: { x: PW - M, y: y + 1 }, thickness: 0.5, color: RULE })
       rightText(page, fontBold, sanitize(li.description), 10, xUp + COL_UP - 4, sy, GRAY)
@@ -268,6 +286,7 @@ export async function generateInvoicePdfBuffer(invoiceId: string): Promise<Buffe
 
     const descLines = wrapText(font, sanitize(li.description), 10, COL_DESC - 8)
     const rowH = Math.max(22, descLines.length * 13 + 10)
+    room(rowH)
 
     page.drawLine({ start: { x: M, y: y + 1 }, end: { x: PW - M, y: y + 1 }, thickness: 0.5, color: RULE })
 
@@ -293,6 +312,8 @@ export async function generateInvoicePdfBuffer(invoiceId: string): Promise<Buffe
   }
 
   // ── Totals ──────────────────────────────────────────────────────────────────
+  // Kept whole: rule, subtotal, tax and the total due box.
+  room(10 + 22 + 22 + 14 + 36, false)
   y -= 10
   page.drawLine({ start: { x: M, y }, end: { x: PW - M, y }, thickness: 0.5, color: RULE })
 
@@ -316,14 +337,22 @@ export async function generateInvoicePdfBuffer(invoiceId: string): Promise<Buffe
   rightText(page, fontBold, fmt(invoice.total_amount as number), 15, PW - M, y, RED)
 
   // ── Thank you ───────────────────────────────────────────────────────────────
-  y -= 52
-  page.drawLine({ start: { x: M, y: y + 24 }, end: { x: PW - M, y: y + 24 }, thickness: 0.5, color: RULE })
-  const tyText = 'Thank you for your business!'
-  centerText(page, font, tyText, 12, PW / 2, y, RED)
+  const noteLines = invoice.notes ? wrapText(font, sanitize(`Notes: ${invoice.notes}`), 10, CW) : []
+  // A courtesy line is not worth a page of its own. The notes are.
+  const NOTES_H = noteLines.length ? 28 + noteLines.length * 13 : 0
+  if (y - 52 - NOTES_H < FOOT) {
+    if (noteLines.length && y - NOTES_H < FOOT) room(PH, false)
+  } else {
+    y -= 52
+    page.drawLine({ start: { x: M, y: y + 24 }, end: { x: PW - M, y: y + 24 }, thickness: 0.5, color: RULE })
+    const tyText = 'Thank you for your business!'
+    centerText(page, font, tyText, 12, PW / 2, y, RED)
+  }
 
-  if (invoice.notes) {
-    y -= 28
-    page.drawText(`Notes: ${invoice.notes}`, { x: M, y, size: 10, font, color: GRAY, maxWidth: CW })
+  if (noteLines.length) y -= 28
+  for (const nl of noteLines) {
+    page.drawText(nl, { x: M, y, size: 10, font, color: GRAY })
+    y -= 13
   }
 
   return Buffer.from(await pdfDoc.save())
