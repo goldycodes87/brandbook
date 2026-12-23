@@ -7,6 +7,7 @@ import { CALVING_LEAD_DAYS, GESTATION_DAYS } from '@/lib/preg-check-followup'
 // Taking an invoice back lives in its own file: these are the only actions the
 // assistant has that destroy something.
 import { voidInvoice, deleteInvoice } from '@/lib/rancher-ai/billing-actions'
+import { recordPurchaseAction, correctGrazingAction } from '@/lib/rancher-ai/record-fixes'
 
 /**
  * Everything RancherAI can change, as data.
@@ -3643,15 +3644,18 @@ const recordTankService: WriteAction = {
 
 // ─── The registry ─────────────────────────────────────────────────────────────
 
+const recordPurchase = recordPurchaseAction({ resolveAnimal, label })
+const correctGrazing = correctGrazingAction({ resolveAnimal, label })
+
 export const WRITE_ACTIONS: readonly WriteAction[] = [
   // Animals
-  updateAnimal, createAnimal, recordWeight, sellAnimal, cullAnimal, deleteAnimal,
+  updateAnimal, createAnimal, recordWeight, sellAnimal, cullAnimal, deleteAnimal, recordPurchase,
   // Health
   createTreatment, createHealthEvent,
   // Reproduction
   recordBreeding, recordPregCheck, recordPregChecks, recordCalving, updateCalving, recordWeaning,
   // Grazing — what the quarterly bill is built from
-  recordGrazing, moveGrazing, endGrazing, createLease, setOwnership,
+  recordGrazing, moveGrazing, endGrazing, correctGrazing, createLease, setOwnership,
   // The tank
   addStraws, recordTankService,
   // Day to day

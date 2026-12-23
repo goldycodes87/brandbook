@@ -616,16 +616,15 @@ const ownerBill: RancherTool = {
       .maybeSingle()
     const theirRate = Number((rateRow as { rate_per_head_month: number | null } | null)?.rate_per_head_month ?? 0)
 
-    const { start: thisQStart } = quarterBounds(quarter, year)
+    // Reaches through the quarter being asked about, so a calf weaned in
+    // February shows when the question is asked in March.
+    const nextQStart = quarter === 4 ? `${year + 1}-01-01` : `${year}-${String(quarter * 3 + 1).padStart(2, '0')}-01`
     const catchUp = theirRate > 0 && !match.is_self
-      ? await grazingCatchUp(supabase, match.id, thisQStart, theirRate)
+      ? await grazingCatchUp(supabase, match.id, nextQStart, theirRate)
       : []
     const catchUpTotal = Math.round(catchUp.reduce((t, l) => t + (Number(l.amount) || 0), 0) * 100) / 100
 
-    // Paid ahead for an animal that then left. Unlike the catch-up this looks at
-    // the quarter being asked about as well: Doug sells a calf in February and
-    // the question in March is about the quarter he sold it in.
-    const nextQStart = quarter === 4 ? `${year + 1}-01-01` : `${year}-${String(quarter * 3 + 1).padStart(2, '0')}-01`
+    // Paid ahead for an animal that then left.
     const credits = match.is_self ? [] : await grazingCredits(supabase, match.id, nextQStart)
     const creditTotal = Math.round(credits.reduce((t, l) => t + (Number(l.amount) || 0), 0) * 100) / 100
     const creditBlock = credits.length

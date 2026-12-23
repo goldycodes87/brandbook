@@ -165,9 +165,14 @@ export async function POST(req: NextRequest) {
   // figure. Two implementations of "what is Doug short" would drift, and the
   // day they disagree is the day neither can be trusted -- which is exactly
   // how a fortnight went on a billing bug that did not exist.
-  const catchUpLines = expenses_only || Number(monthlyRate) <= 0
-    ? []
-    : await grazingCatchUp(supabase, owner_id, bStart, Number(monthlyRate))
+  // On an expenses-only invoice as well: these are finished quarters, and an
+  // owner who is leaving may never get another.
+  let catchUpLines: LineItem[]
+  try {
+    catchUpLines = await grazingCatchUp(supabase, owner_id, bStart, Number(monthlyRate) || 0)
+  } catch (err) {
+    return NextResponse.json({ error: (err as Error).message }, { status: 500 })
+  }
 
   if (catchUpLines.length > 0) {
     lineItems.push({
@@ -424,7 +429,7 @@ export async function POST(req: NextRequest) {
     p_line_items:         lineItems,
     p_total:              total,
     p_notes: expenses_only
-      ? `Q${expense_quarter} ${2000 + expYY} expenses only — no grazing billed`
+      ? `Q${expense_quarter} ${2000 + expYY} expenses only — no grazing billed ahead`
       : `Q${billing_quarter} ${2000 + billing_year} grazing + Q${expense_quarter} ${2000 + expYY} expenses`,
     p_expense_quarter:    expense_quarter,
     p_expense_year:       expYY,

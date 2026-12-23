@@ -149,14 +149,23 @@ export async function loadOwnerHerd(
   const { data: firstRows } = animals.length
     ? await supabase
         .from('grazing_assignments')
-        .select('animal_id, start_date')
+        .select('animal_id, start_date, owner_id')
         .in('animal_id', animals.map(a => a.id))
+        .order('start_date')
     : { data: [] }
 
   const firstDay = new Map<string, string>()
-  for (const r of (firstRows ?? []) as Array<{ animal_id: string; start_date: string }>) {
-    const seen = firstDay.get(r.animal_id)
-    if (!seen || r.start_date < seen) firstDay.set(r.animal_id, r.start_date)
+  // Bought from another owner here, it joined THIS herd the day it changed
+  // hands, not the day the last man brought it in. A co-owned one is stamped
+  // with a single name, so there the first day of all stands.
+  let before: { animal_id: string; owner_id: string | null } | null = null
+  const rowsByAnimal = ((firstRows ?? []) as Array<{ animal_id: string; start_date: string; owner_id: string | null }>)
+    .slice().sort((a, b) => a.animal_id.localeCompare(b.animal_id) || a.start_date.localeCompare(b.start_date))
+  for (const r of rowsByAnimal) {
+    const bought = before?.animal_id === r.animal_id && before.owner_id !== ownerId &&
+      r.owner_id === ownerId && !heldPct.has(r.animal_id)
+    if (!firstDay.has(r.animal_id) || bought) firstDay.set(r.animal_id, r.start_date)
+    before = r
   }
 
   return animals.map(a => {

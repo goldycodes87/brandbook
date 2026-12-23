@@ -37,7 +37,7 @@ export type LineItem = {
    * first day it was billed from. This is what an animal that leaves partway
    * through is credited against, so the credit can only return what was paid.
    */
-  grazing_head?: Array<{ id: string; label: string; share: number; from: string }>
+  grazing_head?: Array<{ id: string; label: string; share: number; from: string; /** Last day charged, when short of the quarter's end. */ to?: string }>
   /** On a credit line: the animal it is for, so it is never credited twice. */
   grazing_credit?: string
 }
