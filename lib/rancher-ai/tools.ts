@@ -521,7 +521,7 @@ async function grazingForQuarter(
     // A calf weaned inside the quarter is charged from the day it came off its
     // dam, so the part charge is shown rather than hidden in a head count.
     part_quarter: q.partCharges.length
-      ? q.partCharges.map(p => `${p.label} weaned ${p.weanedOn} — ${p.months} of 3 months, ${money(p.amount)}`)
+      ? q.partCharges.map(p => `${p.label} ${p.reason === 'weaned' ? 'weaned' : 'joined the herd'} ${p.from} — ${p.months} of 3 months, ${money(p.amount)}`)
       : undefined,
     why: `No invoice has been raised carrying ${period} grazing. At today's head count it would be ${money(q.total)}.`,
   }

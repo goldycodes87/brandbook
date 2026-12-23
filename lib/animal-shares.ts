@@ -106,6 +106,7 @@ export async function loadOwnerHerd(
 ): Promise<Array<{
   id: string; sex: string | null; weaning_date: string | null; dam_id: string | null
   tag_number: string | null; ear_tag_color: string | null; label: string; share: number
+  joinedOn: string | null
 }>> {
   const { data: shareRows } = await supabase
     .from('animal_shares')
@@ -142,6 +143,22 @@ export async function loadOwnerHerd(
   // Shares for every animal in the set, so a co-owned one knows its whole.
   const allShares = await loadShares(supabase, animals.map(a => a.id), asOf)
 
+  // The first day each animal was on grass at all. An animal that arrived
+  // partway through a quarter owes that quarter in part, not in full, and
+  // this is the date that says so.
+  const { data: firstRows } = animals.length
+    ? await supabase
+        .from('grazing_assignments')
+        .select('animal_id, start_date')
+        .in('animal_id', animals.map(a => a.id))
+    : { data: [] }
+
+  const firstDay = new Map<string, string>()
+  for (const r of (firstRows ?? []) as Array<{ animal_id: string; start_date: string }>) {
+    const seen = firstDay.get(r.animal_id)
+    if (!seen || r.start_date < seen) firstDay.set(r.animal_id, r.start_date)
+  }
+
   return animals.map(a => {
     const mine = allShares.get(a.id)
     let share = 1
@@ -154,6 +171,7 @@ export async function loadOwnerHerd(
       tag_number: a.tag_number, ear_tag_color: a.ear_tag_color,
       label: `#${a.tag_number}${a.ear_tag_color ? ` ${a.ear_tag_color}` : ''}`,
       share,
+      joinedOn: firstDay.get(a.id) ?? null,
     }
   }).filter(a => a.share > 0)
 }

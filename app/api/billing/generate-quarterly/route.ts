@@ -140,9 +140,11 @@ export async function POST(req: NextRequest) {
 
     for (const part of grazing.partCharges) {
       lineItems.push({
-        description:
-          `Grazing Per Head/Month — ${part.label}, weaned ${fmtDate(part.weanedOn)} ` +
-          `(${part.months} of 3 months, prorated from the weaning date)`,
+        description: part.reason === 'weaned'
+          ? `Grazing Per Head/Month — ${part.label}, weaned ${fmtDate(part.from)} ` +
+            `(${part.months} of 3 months, prorated from the weaning date)`
+          : `Grazing Per Head/Month — ${part.label}, joined the herd ${fmtDate(part.from)} ` +
+            `(${part.months} of 3 months, prorated from that date)`,
         quantity:   part.months,
         unit_price: Number(monthlyRate),
         amount:     part.amount,
@@ -199,45 +201,48 @@ export async function POST(req: NextRequest) {
     for (const qStart of finished) {
       const qEnd = quarterEndOf(qStart)
 
-      // Calves weaned inside this quarter, with who owned them on the day —
-      // read off the grazing assignment covering that date, which is the same
-      // record the expense split trusts, falling back to the animal itself.
-      const { data: weanedRows } = await supabase
-        .from('animals')
-        .select('id, tag_number, ear_tag_color, owner_id, dam_id, sex, weaning_date')
-        .eq('sex', 'calf')
-        .gt('weaning_date', qStart)
-        .lte('weaning_date', qEnd)
+      // Everything that became billable to this owner INSIDE this quarter and
+      // so was not in the head count when the invoice went out on day one:
+      // calves weaned off their dams, and animals that arrived. Both are the
+      // same fact and are priced the same way.
+      const herdThen = await loadOwnerHerd(supabase, owner_id, qEnd)
 
-      const weaned = (weanedRows ?? []) as unknown as Array<{
-        id: string; tag_number: string | null; ear_tag_color: string | null
-        owner_id: string | null; dam_id: string | null; sex: string | null; weaning_date: string
-      }>
-      if (weaned.length === 0) continue
+      const candidates = herdThen.filter(h => {
+        const weanedInside =
+          h.sex?.toLowerCase() === 'calf' && h.weaning_date &&
+          h.weaning_date > qStart && h.weaning_date <= qEnd
+        const joinedInside = h.joinedOn && h.joinedOn > qStart && h.joinedOn <= qEnd
+        return weanedInside || joinedInside
+      })
+      if (candidates.length === 0) continue
 
+      // Who held it on the day it became billable — read off the grazing
+      // assignment covering that date, the same record the expense split
+      // trusts. An animal that changed hands since must not be caught up
+      // against its new owner for a quarter it spent with somebody else.
       const { data: holdRows } = await supabase
         .from('grazing_assignments')
         .select('animal_id, owner_id, start_date, end_date')
-        .in('animal_id', weaned.map(w => w.id))
+        .in('animal_id', candidates.map(c => c.id))
 
       const holds = (holdRows ?? []) as unknown as Array<{
         animal_id: string; owner_id: string | null; start_date: string; end_date: string | null
       }>
 
-      const ownerOnDay = (calfId: string, day: string, fallback: string | null) => {
+      const mine = candidates.filter(c => {
+        const day = (c.sex?.toLowerCase() === 'calf' && c.weaning_date && c.weaning_date > qStart)
+          ? c.weaning_date : (c.joinedOn ?? qStart)
         const hit = holds.find(h =>
-          h.animal_id === calfId && h.start_date <= day && (h.end_date === null || h.end_date >= day))
-        return hit?.owner_id ?? fallback
-      }
-
-      const mine = weaned.filter(w => ownerOnDay(w.id, w.weaning_date, w.owner_id) === owner_id)
+          h.animal_id === c.id && h.start_date <= day && (h.end_date === null || h.end_date >= day))
+        // A co-owned animal has no single holder; its share already says this
+        // owner holds part of it, so it qualifies on that basis.
+        if (c.share < 1) return true
+        return (hit?.owner_id ?? null) === owner_id
+      })
       if (mine.length === 0) continue
 
       const already = chargedCalves.get(qStart) ?? new Set<string>()
-      const labelOf = (w: typeof mine[number]) =>
-        `#${w.tag_number}${w.ear_tag_color ? ` ${w.ear_tag_color}` : ''}`
-
-      const owing = mine.filter(w => !already.has(labelOf(w)))
+      const owing = mine.filter(m => !already.has(m.label))
       if (owing.length === 0) continue
 
       // Priced by the same function the invoice uses, over that quarter, so a
@@ -245,14 +250,12 @@ export async function POST(req: NextRequest) {
       const priced = grazingForQuarter(
         owing.map(w => ({
           id: w.id, sex: w.sex, weaning_date: w.weaning_date, dam_id: w.dam_id,
-          label: labelOf(w),
+          label: w.label, share: w.share, joinedOn: w.joinedOn,
         })),
         Number(monthlyRate),
         qStart,
         qEnd,
-        // These are calves on their own, without their dams in the list. They
-        // were on a dam -- that is the whole reason they were billed as a pair
-        // and now need settling.
+        // Calves here are priced on their own, without their dams in the list.
         { assumeOnDam: true },
       )
 
@@ -260,10 +263,13 @@ export async function POST(req: NextRequest) {
         catchUpLines.push({
           // The quantity column is months, and nothing on the page says so
           // unless the description does.
-          description:
-            `Weaned calf on ${fmtDate(part.weanedOn)}, grazing prorated from ` +
-            `${fmtDate(part.weanedOn)} to ${fmtDate(qEnd)}. ${part.label} — ` +
-            `${part.months} months at ${money(Number(monthlyRate))}/head/month`,
+          description: part.reason === 'weaned'
+            ? `Weaned calf on ${fmtDate(part.from)}, grazing prorated from ` +
+              `${fmtDate(part.from)} to ${fmtDate(qEnd)}. ${part.label} — ` +
+              `${part.months} months at ${money(Number(monthlyRate))}/head/month`
+            : `Joined the herd on ${fmtDate(part.from)}, grazing prorated from ` +
+              `${fmtDate(part.from)} to ${fmtDate(qEnd)}. ${part.label} — ` +
+              `${part.months} months at ${money(Number(monthlyRate))}/head/month`,
           quantity:    part.months,
           unit_price:  Number(monthlyRate),
           amount:      part.amount,

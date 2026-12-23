@@ -129,6 +129,12 @@ export interface BillableAnimal {
    * owned half costs half the per-head rate.
    */
   share?: number
+  /**
+   * The first day this animal was in this owner's herd, when it arrived after
+   * the quarter began. A heifer bought on 28 December owes four days of that
+   * quarter, not three months of it.
+   */
+  joinedOn?: string | null
 }
 
 /**
@@ -166,7 +172,15 @@ export function grazingForQuarter(
   fullUnits: number
   pairCalves: number
   head: number
-  partCharges: Array<{ label: string; weanedOn: string; months: number; amount: number }>
+  partCharges: Array<{
+    label: string
+    /** The day it became billable. */
+    from: string
+    /** Why it started partway through: weaned off its dam, or arrived. */
+    reason: 'weaned' | 'joined'
+    months: number
+    amount: number
+  }>
   /** Animals billed at less than a whole head, because they are owned in part. */
   partShares: Array<{ label: string; share: number; amount: number }>
   total: number
@@ -181,36 +195,54 @@ export function grazingForQuarter(
 
   let fullUnits = 0
   let pairCalves = 0
-  const partCharges: Array<{ label: string; weanedOn: string; months: number; amount: number }> = []
+  const partCharges: Array<{
+    label: string; from: string; reason: 'weaned' | 'joined'; months: number; amount: number
+  }> = []
   const partShares: Array<{ label: string; share: number; amount: number }> = []
 
   for (const a of animals) {
-    const isCalf   = a.sex?.toLowerCase() === 'calf'
-    const onDam    = opts?.assumeOnDam ? true : Boolean(a.dam_id && ids.has(a.dam_id))
-    const weaned   = a.weaning_date
+    const isCalf = a.sex?.toLowerCase() === 'calf'
+    const onDam  = opts?.assumeOnDam ? true : Boolean(a.dam_id && ids.has(a.dam_id))
+    const weaned = a.weaning_date
+    const held   = a.share ?? 1
+
+    // Not here yet at all during this quarter.
+    if (a.joinedOn && a.joinedOn > quarterEnd) continue
 
     // Still on a dam this owner holds for the whole quarter: bills with her.
     if (isCalf && onDam && (!weaned || weaned > quarterEnd)) { pairCalves++; continue }
 
-    // Weaned inside the quarter: charged from that day to the quarter's end.
-    if (isCalf && onDam && weaned && weaned > quarterStart && weaned <= quarterEnd) {
-      const from = new Date(`${weaned}T00:00:00Z`).getTime()
-      const days = Math.round((qEnd - from) / dayMs) + 1
+    // The day it STARTED being billable to this owner, whichever came later:
+    // the day it came off its dam, or the day it arrived. Both are the same
+    // fact — it was not chargeable at the start of the quarter and became so
+    // partway through — so they are priced the same way and differ only in
+    // what the invoice line says.
+    const weanStart = isCalf && onDam && weaned && weaned > quarterStart && weaned <= quarterEnd
+      ? weaned : null
+    const joinStart = a.joinedOn && a.joinedOn > quarterStart && a.joinedOn <= quarterEnd
+      ? a.joinedOn : null
+
+    const startedOn = weanStart && joinStart
+      ? (weanStart > joinStart ? weanStart : joinStart)
+      : (weanStart ?? joinStart)
+
+    if (startedOn) {
+      const from   = new Date(`${startedOn}T00:00:00Z`).getTime()
+      const days   = Math.round((qEnd - from) / dayMs) + 1
       const months = (days / quarterDays) * 3
-      const held = a.share ?? 1
       partCharges.push({
-        label: a.label ?? a.id,
-        weanedOn: weaned,
+        label:  a.label ?? a.id,
+        from:   startedOn,
+        reason: startedOn === weanStart ? 'weaned' : 'joined',
         months: Math.round(months * 100) / 100,
         amount: Math.round(months * rate * held * 100) / 100,
       })
       continue
     }
 
-    // Owned in part: billed in part. A half-interest in a heifer is half the
-    // per-head rate, and it gets its own line rather than being rounded into
-    // the head count, where half a head would read as an error.
-    const held = a.share ?? 1
+    // Owned in part for the whole quarter: billed in part. A half-interest in
+    // a heifer is half the per-head rate, and it gets its own line rather than
+    // being rounded into the head count, where half a head reads as an error.
     if (held < 1) {
       partShares.push({
         label: a.label ?? a.id,
