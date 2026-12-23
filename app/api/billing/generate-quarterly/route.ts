@@ -6,6 +6,7 @@ import { loadQuarterAllocations, quarterRange, type ExpenseMeta } from '@/lib/ex
 import type { Allocation } from '@/lib/expense-allocation'
 import { fmtDate } from '@/lib/format'
 import { grazingForQuarter } from '@/lib/lease-calculations'
+import { loadOwnerHerd } from '@/lib/animal-shares'
 import { buildExpenseSections, invoiceTotal, type LineItem } from '@/lib/invoice-line-items'
 
 /** Last day of the quarter a date falls in. Grazing lines are keyed by first day. */
@@ -65,21 +66,18 @@ export async function POST(req: NextRequest) {
 
   const monthlyRate = contract?.rate_per_head_month ?? 0
 
-  // ── Step 3: Fetch active owner animals ───────────────────────────────────────
-  const { data: ownerAnimalsAll } = await supabase
-    .from('animals')
-    .select('id, sex, weaning_date, dam_id, tag_number, ear_tag_color')
-    .eq('owner_id', owner_id)
-    .eq('status', 'active')
+  // The quarter's last day, needed before Step 3 so shares are read as they
+  // stand for the quarter being billed rather than as they stand today.
+  const { end: bEndEarly } = quarterRange(billing_year, billing_quarter)
 
-  type OwnerAnimal = {
-    id: string; sex: string | null; weaning_date: string | null; dam_id: string | null
-    tag_number: string | null; ear_tag_color: string | null
-  }
-  const ownerAnimalsFull = ((ownerAnimalsAll ?? []) as unknown as OwnerAnimal[]).map(a => ({
-    ...a,
-    label: `#${a.tag_number}${a.ear_tag_color ? ` ${a.ear_tag_color}` : ''}`,
-  }))
+  // ── Step 3: Fetch active owner animals ───────────────────────────────────────
+  //
+  // "Whose animals are these" is not the same question as "what is this owner
+  // billed for" once an animal can be co-owned. loadOwnerHerd answers the
+  // second: the ones wholly theirs plus the ones they hold a share of, each
+  // carrying the fraction. Asking animals.owner_id alone would leave a heifer
+  // recorded under one man's name entirely off the other's invoice.
+  const ownerAnimalsFull = await loadOwnerHerd(supabase, owner_id, bEndEarly)
 
   const sexBreakdown: Record<string, number> = {}
   for (const a of ownerAnimalsFull) {

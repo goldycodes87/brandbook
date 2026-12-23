@@ -89,6 +89,75 @@ export function splitByShares(
   return mine.map(s => ({ owner_id: s.owner_id, amount: (amount * s.pct) / total }))
 }
 
+/**
+ * An owner's herd for billing: the animals wholly theirs, plus the ones they
+ * hold a share of, each carrying the fraction they hold.
+ *
+ * This exists because `animals.owner_id = X` is not the same question as "what
+ * is X billed for" once an animal can be co-owned. The quarterly generator and
+ * owner_bill both asked the first and meant the second, so a heifer recorded
+ * under Grant's name would never have reached Doug's invoice and he would have
+ * paid nothing for the half he owns.
+ */
+export async function loadOwnerHerd(
+  supabase: DB,
+  ownerId: string,
+  asOf: string,
+): Promise<Array<{
+  id: string; sex: string | null; weaning_date: string | null; dam_id: string | null
+  tag_number: string | null; ear_tag_color: string | null; label: string; share: number
+}>> {
+  const { data: shareRows } = await supabase
+    .from('animal_shares')
+    .select('animal_id, share_pct, effective_from, effective_to')
+    .eq('owner_id', ownerId)
+    .lte('effective_from', asOf)
+
+  const live = ((shareRows ?? []) as Array<{
+    animal_id: string; share_pct: number; effective_from: string; effective_to: string | null
+  }>).filter(r => r.effective_to === null || r.effective_to >= asOf)
+
+  const heldPct = new Map(live.map(r => [r.animal_id, Number(r.share_pct) || 0]))
+
+  // Own outright, or hold a piece of. A co-owned animal appears once whichever
+  // name is on animals.owner_id.
+  const ids = [...heldPct.keys()]
+  const { data: rows } = ids.length
+    ? await supabase
+        .from('animals')
+        .select('id, sex, weaning_date, dam_id, tag_number, ear_tag_color, owner_id')
+        .eq('status', 'active')
+        .or(`owner_id.eq.${ownerId},id.in.(${ids.join(',')})`)
+    : await supabase
+        .from('animals')
+        .select('id, sex, weaning_date, dam_id, tag_number, ear_tag_color, owner_id')
+        .eq('status', 'active')
+        .eq('owner_id', ownerId)
+
+  const animals = (rows ?? []) as unknown as Array<{
+    id: string; sex: string | null; weaning_date: string | null; dam_id: string | null
+    tag_number: string | null; ear_tag_color: string | null; owner_id: string | null
+  }>
+
+  // Shares for every animal in the set, so a co-owned one knows its whole.
+  const allShares = await loadShares(supabase, animals.map(a => a.id), asOf)
+
+  return animals.map(a => {
+    const mine = allShares.get(a.id)
+    let share = 1
+    if (mine && mine.length > 0) {
+      const whole = mine.reduce((t, x) => t + x.pct, 0)
+      share = whole > 0 ? (heldPct.get(a.id) ?? 0) / whole : 0
+    }
+    return {
+      id: a.id, sex: a.sex, weaning_date: a.weaning_date, dam_id: a.dam_id,
+      tag_number: a.tag_number, ear_tag_color: a.ear_tag_color,
+      label: `#${a.tag_number}${a.ear_tag_color ? ` ${a.ear_tag_color}` : ''}`,
+      share,
+    }
+  }).filter(a => a.share > 0)
+}
+
 /** What fraction of an animal one owner holds, 0–1. Used for the grazing fee. */
 export function shareOf(
   animalId: string,

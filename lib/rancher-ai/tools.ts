@@ -8,6 +8,7 @@ import {
   grazingForQuarter as quarterGrazingFee,
   calcOverlapDays, calcAnimalCost, calcPeriodLevelCost, getRateLabel,
 } from '@/lib/lease-calculations'
+import { loadOwnerHerd } from '@/lib/animal-shares'
 import {
   adjustEpd, AB_TRAITS, TRAIT_LABEL, TRAIT_COLUMN,
   TABLE_EDITION, TABLE_SOURCE, TABLE_URL, type AbTrait,
@@ -500,20 +501,11 @@ async function grazingForQuarter(
     }
   }
 
-  const { data: herd } = await supabase
-    .from('animals')
-    .select('id, sex, weaning_date, dam_id, tag_number, ear_tag_color')
-    .eq('owner_id', owner.id)
-    .eq('status', 'active')
-
-  const animals = ((herd ?? []) as Array<{
-    id: string; sex: string | null; weaning_date: string | null; dam_id: string | null
-    tag_number: string | null; ear_tag_color: string | null
-  }>).map(a => ({ ...a, label: `#${a.tag_number}${a.ear_tag_color ? ` ${a.ear_tag_color}` : ''}` }))
-
-  // The same function the invoice generator uses, over the same quarter, so
-  // this figure and the invoice cannot disagree.
+  // The same herd the invoice generator bills: wholly-owned plus share-held,
+  // each carrying its fraction. Asking animals.owner_id alone would quote a
+  // figure the invoice then disagrees with.
   const { start, end } = quarterBounds(quarter, year)
+  const animals = await loadOwnerHerd(supabase, owner.id, end)
   const q = quarterGrazingFee(animals, rate, start, end)
 
   return {
