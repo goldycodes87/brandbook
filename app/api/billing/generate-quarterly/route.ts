@@ -104,7 +104,8 @@ export async function POST(req: NextRequest) {
   // must not be charged grazing for one they will not be here for. Without
   // this the generator bills head count as it stands today, which for a man
   // selling out is exactly the wrong number.
-  if (!expenses_only && monthlyRate > 0 && (billableUnits > 0 || grazing.partCharges.length > 0)) {
+  if (!expenses_only && monthlyRate > 0 &&
+      (billableUnits > 0 || grazing.partCharges.length > 0 || grazing.partShares.length > 0)) {
     if (billableUnits > 0) {
       const pairNote = billingPairCalfCount > 0
         ? ` (${billingPairCalfCount} pair calf${billingPairCalfCount > 1 ? 's' : ''} counted as 1 unit with dam)`
@@ -122,6 +123,21 @@ export async function POST(req: NextRequest) {
     // the day it came off. Folding it into the head count would leave a line
     // whose quantity times unit price does not equal its amount, on a bill the
     // owner is going to check.
+    // An animal owned in part is billed in part, on its own line. Folding half
+    // a heifer into the head count would print a quantity of 9.5 head, which
+    // reads as an error to the man paying the bill.
+    for (const part of grazing.partShares) {
+      lineItems.push({
+        description:
+          `Grazing Per Head/Month — ${part.label}, ${(part.share * 100).toFixed(0)}% share ` +
+          `(owned jointly), 3 months at ${money(Number(monthlyRate))}/head/month`,
+        quantity:    Math.round(part.share * 3 * 100) / 100,
+        unit_price:  Number(monthlyRate),
+        amount:      part.amount,
+        grazing_for: bStart,
+      })
+    }
+
     for (const part of grazing.partCharges) {
       lineItems.push({
         description:
