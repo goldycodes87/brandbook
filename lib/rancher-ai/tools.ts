@@ -11,6 +11,7 @@ import {
 import { loadOwnerHerd, loadShares } from '@/lib/animal-shares'
 import { grazingCatchUp } from '@/lib/grazing-catchup'
 import { grazingCredits } from '@/lib/grazing-credit'
+import { lateExpenses } from '@/lib/late-expenses'
 import { buildReport, OWNER_REPORTS, REPORT_KINDS, type ReportKind } from '@/lib/ranch-reports'
 import { generateReportPdfBuffer } from '@/lib/generate-invoice-pdf'
 import { uploadToR2 } from '@/lib/r2'
@@ -559,7 +560,8 @@ const ownerBill: RancherTool = {
       "for Q3 for Andy Holloman'. Returns BOTH halves of the bill: the grazing fee " +
       '(head count times the per-head-month rate — billed a quarter ahead) and the share of ranch ' +
       'expenses, which are billed a quarter behind, plus any grazing credit for an animal that left ' +
-      'partway through a quarter already paid for. Separates what has been invoiced from what is ' +
+      'partway through a quarter already paid for, and any late expense entered after its own quarter ' +
+      'was invoiced. Separates what has been invoiced from what is ' +
       'still pending, because pending can still change.',
     input_schema: {
       type: 'object',
@@ -636,6 +638,19 @@ const ownerBill: RancherTool = {
         }
       : undefined
 
+    // Entered after its quarter was invoiced, so it goes on the next one. Only
+    // quarters BEFORE the one asked about: this quarter's own are in `expenses`.
+    const late = match.is_self ? null : await lateExpenses(supabase, match.id, { quarter, year })
+    const lateBlock = late && late.rows.length
+      ? {
+          total: signed(late.total),
+          why: `Dated in ${late.quarters.join(' and ')}, but entered after that quarter's invoice had ` +
+               'gone out. It goes on the next invoice raised, in its own section.',
+          lines: late.lines.filter(l => !l.is_header && !l.is_subtotal)
+            .map(l => `${l.description} — ${signed(l.amount)}`),
+        }
+      : undefined
+
     // Invoices that touch this quarter from either side, so the whole-invoice
     // totals are visible and a section subtotal can never be mistaken for one.
     const touching = invoices
@@ -683,6 +698,7 @@ const ownerBill: RancherTool = {
         expenses: { note: `No ranch expenses are allocated to ${ownerLabel(match)} for Q${quarter} ${year} yet.` },
         catch_up_owed: catchUpBlock,
         grazing_credit: creditBlock,
+        late_expenses: lateBlock,
         invoices: touching.length ? touching : undefined,
       }
     }
@@ -727,7 +743,8 @@ const ownerBill: RancherTool = {
       // shown here because "what does Doug owe" is wrong without it.
       catch_up_owed: catchUpBlock,
       grazing_credit: creditBlock,
-      bill_total: signed(summary.total + grazingBilled + catchUpTotal + creditTotal),
+      late_expenses: lateBlock,
+      bill_total: signed(summary.total + grazingBilled + catchUpTotal + creditTotal + (late?.total ?? 0)),
       how_it_works:
         `Q${quarter} grazing is charged ahead on the Q${quarter} invoice; Q${quarter} expenses are ` +
         'charged behind, on the NEXT quarter\'s invoice. One invoice therefore carries two different ' +

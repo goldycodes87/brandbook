@@ -1,5 +1,6 @@
 import type { Allocation } from '@/lib/expense-allocation'
 import type { ExpenseMeta } from '@/lib/expense-allocation-data'
+import { fmtDate } from '@/lib/format'
 
 export type LineItem = {
   description: string
@@ -180,6 +181,51 @@ export function buildExpenseSections(
   section('OWNER SPECIFIC', ownItems)
 
   return out
+}
+
+/**
+ * Charges from a quarter that had already been invoiced when they were entered.
+ *
+ * One line per charge, dated and never grouped. Somebody reading this has
+ * already paid for that quarter and will want to know exactly what turned up,
+ * so the share is in the words too: the PDF prints the description and not
+ * share_note.
+ */
+export function buildLateSection(
+  rows: Array<{ alloc: Allocation; meta: ExpenseMeta }>,
+  opts: { period: string; tags?: Map<string, string> },
+): LineItem[] {
+  if (rows.length === 0) return []
+  const lines = [...rows]
+    .sort((a, b) => (a.meta.expense_date ?? '').localeCompare(b.meta.expense_date ?? ''))
+    .map(({ alloc, meta }): LineItem => {
+      const what  = meta.description?.trim() || meta.category_name?.trim() || 'Expense'
+      const tag   = meta.animal_id ? opts.tags?.get(meta.animal_id) : null
+      const pool  = Number(meta.total_amount) || 0
+      const part  = round2(pool - alloc.amount) !== 0 && pool !== 0
+      const share = part ? `${Math.round((alloc.amount / pool) * 1000) / 10}% of ${usd(pool)}` : null
+      const notes = [
+        tag ? `#${tag}` : null,
+        meta.lease_name,
+        meta.expense_date ? fmtDate(meta.expense_date) : null,
+        share ? `your share ${share}` : null,
+      ].filter(Boolean)
+      return {
+        description:  notes.length ? `${what} (${notes.join(', ')})` : what,
+        quantity:     1,
+        unit_price:   round2(pool),
+        amount:       alloc.amount,
+        expense_type: alloc.kind,
+        ...(share ? { share_note: share } : {}),
+        ...(meta.is_lease_specific ? {} : { is_whole_herd: true }),
+      }
+    })
+  return [
+    { description: `LATE EXPENSES, ${opts.period} (entered after that quarter was invoiced)`,
+      quantity: null, unit_price: null, amount: 0, is_header: true },
+    ...lines,
+    { description: 'Subtotal', quantity: null, unit_price: null, amount: invoiceTotal(lines), is_subtotal: true },
+  ]
 }
 
 /**

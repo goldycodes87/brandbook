@@ -20,7 +20,7 @@ export interface HeldAnimal {
 
 /** A failed read must not look like "nothing owed" on a man's bill. */
 export function must<T>(r: { data: unknown; error: { message: string } | null }): T[] {
-  if (r.error) throw new Error(`Could not work out the grazing: ${r.error.message}`)
+  if (r.error) throw new Error(`Could not work out the bill: ${r.error.message}`)
   return (r.data ?? []) as T[]
 }
 
@@ -60,21 +60,11 @@ export async function loadHoldings(supabase: DB, ids: string[]) {
   const firstDay = (id: string): string | null =>
     stays.filter(s => s.animal_id === id).map(s => s.start_date).sort()[0] ?? null
 
-  /** The fraction this owner held, of an animal still here, on a day. */
-  const held = (ownerId: string, id: string, day: string): number => {
-    const a = animals.get(id)
-    if (!a) return 0
-    const last = lastDay(id)
-    if (last && day > last) return 0
-    const live = shares.filter(s =>
-      s.animal_id === id && s.effective_from <= day && (!s.effective_to || s.effective_to >= day))
-    const whole = live.reduce((t, s) => t + Number(s.share_pct), 0)
-    if (whole > 0) return live.filter(s => s.owner_id === ownerId).reduce((t, s) => t + Number(s.share_pct), 0) / whole
-
-    const own = (o: string | null) => ((o ?? self) === ownerId ? 1 : 0)
+  /** Whose it was on a day, leaving shares aside. */
+  const ownerOn = (id: string, day: string): string | null => {
     const mine = handovers.filter(h => h.animal === id)
     const next = mine.find(h => h.on! >= day)
-    if (next) return own(next.from)
+    if (next) return next.from ?? self
     // No recorded handover still to come, so whose grass it was standing on that
     // day decides, the same record the hay is split by. Correcting a wrong owner
     // on the animal's page is not a sale and must not look like one, and an
@@ -84,11 +74,24 @@ export async function loadHoldings(supabase: DB, ids: string[]) {
     // Unless that stay runs straight through the last handover, never having
     // been split. Then it still carries the seller's name.
     const sold = mine.at(-1)
-    if (stay && sold && stay.start_date <= sold.on!) return own(a.owner_id)
-    return own(stay?.owner_id ?? a.owner_id)
+    const now  = animals.get(id)?.owner_id
+    if (stay && sold && stay.start_date <= sold.on!) return now ?? self
+    return stay?.owner_id ?? now ?? self
   }
 
-  return { animals, held, lastDay, firstDay }
+  /** The fraction this owner held, of an animal still here, on a day. */
+  const held = (ownerId: string, id: string, day: string): number => {
+    if (!animals.has(id)) return 0
+    const last = lastDay(id)
+    if (last && day > last) return 0
+    const live = shares.filter(s =>
+      s.animal_id === id && s.effective_from <= day && (!s.effective_to || s.effective_to >= day))
+    const whole = live.reduce((t, s) => t + Number(s.share_pct), 0)
+    if (whole > 0) return live.filter(s => s.owner_id === ownerId).reduce((t, s) => t + Number(s.share_pct), 0) / whole
+    return ownerOn(id, day) === ownerId ? 1 : 0
+  }
+
+  return { animals, held, ownerOn, lastDay, firstDay }
 }
 
 /** "sold", "died", "butchered": how an animal left, for a line on a bill. */

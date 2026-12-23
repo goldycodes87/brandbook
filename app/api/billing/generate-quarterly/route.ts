@@ -9,6 +9,7 @@ import { grazingForQuarter } from '@/lib/lease-calculations'
 import { loadOwnerHerd } from '@/lib/animal-shares'
 import { grazingCatchUp } from '@/lib/grazing-catchup'
 import { grazingCredits } from '@/lib/grazing-credit'
+import { lateExpenses, type LateExpenses } from '@/lib/late-expenses'
 import { buildExpenseSections, invoiceTotal, type LineItem } from '@/lib/invoice-line-items'
 
 /** Last day of the quarter a date falls in. Grazing lines are keyed by first day. */
@@ -324,6 +325,24 @@ export async function POST(req: NextRequest) {
     tags:    tagsById,
   }))
 
+  // ── Late expenses ───────────────────────────────────────────────────────────
+  //
+  // Dated in a quarter this owner has already been invoiced for, and entered
+  // since. Frozen below with everything else, so each is charged once. On an
+  // expenses-only invoice too, which may be the last an owner gets.
+  let late: LateExpenses
+  try {
+    late = await lateExpenses(supabase, owner_id, { quarter: expense_quarter, year: expense_year })
+  } catch (err) {
+    return NextResponse.json({ error: (err as Error).message }, { status: 500 })
+  }
+  lineItems.push(...late.lines)
+  for (const { alloc } of late.rows) {
+    ownerAllocations.push(alloc)
+    if (alloc.kind !== 'shared') billedExpenseIds.add(alloc.expense_id)
+  }
+  const lateNote = late.quarters.length ? ` + late ${late.quarters.join(', ')} expenses` : ''
+
   // Headers carry no money and subtotals carry money already counted above
   // them — summing the array raw would bill every expense twice.
   const total        = invoiceTotal(lineItems)
@@ -429,8 +448,8 @@ export async function POST(req: NextRequest) {
     p_line_items:         lineItems,
     p_total:              total,
     p_notes: expenses_only
-      ? `Q${expense_quarter} ${2000 + expYY} expenses only — no grazing billed ahead`
-      : `Q${billing_quarter} ${2000 + billing_year} grazing + Q${expense_quarter} ${2000 + expYY} expenses`,
+      ? `Q${expense_quarter} ${2000 + expYY} expenses only — no grazing billed ahead${lateNote}`
+      : `Q${billing_quarter} ${2000 + billing_year} grazing + Q${expense_quarter} ${2000 + expYY} expenses${lateNote}`,
     p_expense_quarter:    expense_quarter,
     p_expense_year:       expYY,
     p_allocations:        ownerAllocations.map(a => ({

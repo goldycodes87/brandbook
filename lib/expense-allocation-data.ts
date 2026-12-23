@@ -8,6 +8,7 @@
 
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { loadShares } from '@/lib/animal-shares'
+import { loadHoldings, must } from '@/lib/ownership-history'
 import {
   computeExpenseAllocations,
   computeHerdDays,
@@ -187,15 +188,15 @@ export async function loadQuarterAllocations(
     ? opts.selfOwnerId
     : await getSelfOwnerId(supabase)
 
-  const { data: rawExpenses } = await supabase
+  const rawExpenses = must(await supabase
     .from('lease_expenses')
     .select(EXPENSE_SELECT)
     .eq('quarter', quarter)
-    .eq('year', year % 100)
+    .eq('year', year % 100))
 
   // Via `unknown`: the generated types model the expense_categories join as an
   // array, but it is many-to-one so PostgREST returns a single object.
-  const allExpenses = (rawExpenses ?? []) as unknown as ExpenseRow[]
+  const allExpenses = rawExpenses as unknown as ExpenseRow[]
 
   const expenses    = new Map<string, ExpenseMeta>()
   const allocations: Allocation[] = []
@@ -204,18 +205,20 @@ export async function loadQuarterAllocations(
   const span = assignmentSpan(allExpenses, windowStart, windowEnd)
 
   // Owner per animal, for animal_specific rows whose own owner_id was never
-  // stamped (older rows predate that).
+  // stamped. Whose it was on the day of the bill, not today: a vet bill from
+  // when a cow was Andy's is not Doug's because he bought her since.
   const animalIds = [...new Set(allExpenses.map(e => e.animal_id).filter((x): x is string => !!x))]
-  const animalOwners = new Map<string, string | null>()
-  if (animalIds.length > 0) {
-    const { data: animalRows } = await supabase
-      .from('animals')
-      .select('id, owner_id')
-      .in('id', animalIds)
-    for (const a of (animalRows ?? []) as unknown as Array<{ id: string; owner_id: string | null }>) {
-      animalOwners.set(a.id, a.owner_id)
+  const billedTo  = new Map<string, string | null>()
+  const unstamped = allExpenses.filter(e =>
+    !e.owner_id && e.animal_id && resolveExpenseKind(toAllocatable(e)) === 'animal_specific')
+  if (unstamped.length > 0) {
+    const { ownerOn } = await loadHoldings(supabase, [...new Set(unstamped.map(e => e.animal_id!))])
+    for (const e of unstamped) {
+      billedTo.set(e.id, ownerOn(e.animal_id!, e.expense_date ?? windowEnd))
     }
   }
+  const toBill = (r: ExpenseRow): AllocatableExpense =>
+    ({ ...toAllocatable(r), owner_id: r.owner_id ?? billedTo.get(r.id) ?? null })
 
   const leaseNames = new Map<string, string>()
   const leaseIds   = [...new Set(allExpenses.filter(e => e.is_lease_specific && e.lease_id).map(e => e.lease_id as string))]
@@ -251,13 +254,11 @@ export async function loadQuarterAllocations(
   }
 
   // ── Whole-herd rows: denominator is every animal on every lease ────────────
-  const { data: rawAssign } = await supabase
+  const assignments = must<AssignRow>(await supabase
     .from('grazing_assignments')
     .select(ASSIGN_SELECT)
     .lte('start_date', span.end)
-    .or(`end_date.is.null,end_date.gte.${span.start}`)
-
-  const assignments = ((rawAssign ?? []) as unknown as AssignRow[]).map(toAssignment)
+    .or(`end_date.is.null,end_date.gte.${span.start}`)).map(toAssignment)
 
   // Over the quarter itself, not the widened span — this is the headline
   // "% of the herd", which should not shift because one expense spilled a
@@ -281,12 +282,11 @@ export async function loadQuarterAllocations(
   const wholeHerd = allExpenses.filter(e => !e.is_lease_specific)
   if (wholeHerd.length > 0) {
     const res = computeExpenseAllocations({
-      expenses: wholeHerd.map(toAllocatable),
+      expenses: wholeHerd.map(toBill),
       assignments,
       windowStart,
       windowEnd,
       selfOwnerId,
-      animalOwners,
       animalShares: sharesByAnimal,
     })
     allocations.push(...res.allocations)
@@ -304,22 +304,19 @@ export async function loadQuarterAllocations(
   }
 
   for (const [leaseId, rows] of byLease) {
-    const { data: rawLeaseAssign } = await supabase
+    const leaseAssignments = must<AssignRow>(await supabase
       .from('grazing_assignments')
       .select(ASSIGN_SELECT)
       .eq('lease_id', leaseId)
       .lte('start_date', span.end)
-      .or(`end_date.is.null,end_date.gte.${span.start}`)
-
-    const leaseAssignments = ((rawLeaseAssign ?? []) as unknown as AssignRow[]).map(toAssignment)
+      .or(`end_date.is.null,end_date.gte.${span.start}`)).map(toAssignment)
 
     const res = computeExpenseAllocations({
-      expenses: rows.map(toAllocatable),
+      expenses: rows.map(toBill),
       assignments: leaseAssignments,
       windowStart,
       windowEnd,
       selfOwnerId,
-      animalOwners,
       animalShares: sharesByAnimal,
     })
     allocations.push(...res.allocations)
