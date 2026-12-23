@@ -63,6 +63,36 @@ See comment block at top of:
   app/api/animals/[id]/route.ts
   app/api/animals/route.ts
 
+## TWO FKs TO ONE TABLE = HINT REQUIRED
+
+The animals self-join below is one case of a general rule, and treating it
+as the only case shipped the same bug again in Dec 2026: grazing_history
+embedded leases(...) when grazing_assignments has TWO foreign keys into
+leases, and the tool failed with PGRST201 on every call.
+
+Before embedding table B inside a query on table A, check whether A has more
+than one FK to B. If it does, name the key:
+  leases!grazing_assignments_lease_id_fkey(property_name)
+
+The pairs in this database that need a hint:
+  animals -> animals              (dam, sire, donor_dam, pair)       4
+  reproduction_events -> animals  (animal, calf, donor_dam, sire)    4
+  embryo_inventory -> animals     (donor_dam, recipient, sire)       3
+  grazing_assignments -> leases   (lease_id, moved_from_lease_id)    2
+  sales -> grazing_owners         (owner_id, buyer_owner_id)         2
+  calf_transfers -> grazing_owners(from_owner_id, to_owner_id)       2
+  health_events -> portal_people  (administered_by, prescribed_by)   2
+  receipt_line_items -> lease_expenses (matched, created)            2
+
+Re-run this to catch new ones:
+  select c.conrelid::regclass, cl.relname, count(*)
+  from pg_constraint c join pg_class cl on cl.oid=c.confrelid
+  where c.contype='f' and c.connamespace='public'::regnamespace
+  group by 1,2 having count(*) > 1;
+
+A WRONG hint fails differently: PGRST200, not PGRST201. Prove a hint against
+live PostgREST before shipping -- bare, hinted, and deliberately wrong.
+
 ## VERIFIED LIVE DB COLUMNS
 
 ### reproduction_events (from lib/database.types.ts)

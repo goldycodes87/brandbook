@@ -2540,7 +2540,10 @@ const moveGrazing: WriteAction = {
     // stop, so it is checked rather than assumed.
     const { data: elsewhereRows } = await supabase
       .from('grazing_assignments')
-      .select('animal_id, lease_id, start_date, end_date, leases(property_name)')
+      // Hinted: grazing_assignments has two foreign keys into leases, so a bare
+      // leases(...) is PGRST201. This is the lease they are on.
+      .select('animal_id, lease_id, start_date, end_date, ' +
+              'leases!grazing_assignments_lease_id_fkey(property_name)')
       .in('animal_id', open.map(r => r.animal_id))
       .neq('lease_id', from.id)
       .lte('start_date', when!)

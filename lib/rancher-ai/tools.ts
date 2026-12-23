@@ -786,8 +786,13 @@ const grazingHistory: RancherTool = {
 
     let q = supabase
       .from('grazing_assignments')
+      // leases! names the foreign key. grazing_assignments points at leases TWICE --
+      // lease_id and moved_from_lease_id -- so a bare leases(...) is ambiguous and
+      // PostgREST refuses the whole query with PGRST201, which is exactly how this
+      // tool failed on every call the day after it shipped. This is the lease they are ON.
       .select('id, animal_id, lease_id, start_date, end_date, owner_id, removal_reason, ' +
-              'animals(tag_number, ear_tag_color, sex, weaning_date, owner_id, status), leases(property_name)')
+              'animals(tag_number, ear_tag_color, sex, weaning_date, owner_id, status), ' +
+              'leases!grazing_assignments_lease_id_fkey(property_name)')
       .order('start_date', { ascending: false })
       .limit(500)
 
