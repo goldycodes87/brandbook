@@ -640,12 +640,26 @@ const ownerBill: RancherTool = {
     const report = await buildAllocationReport(supabase, { quarter, year, ownerId: match.id })
     const summary = report.owners.find(o => o.owner_id === match.id)
 
+    // A catch-up is for the quarters BEHIND this one, so it is most often asked
+    // about a quarter with no expenses allocated yet — which is exactly this
+    // branch. Leaving it out here hid Doug's $365.21 in the one place the
+    // question gets asked.
+    const catchUpBlock = catchUp.length
+      ? {
+          total: money(catchUpTotal),
+          why: 'Grazing is billed a quarter ahead, so these became billable after that ' +
+               "quarter's invoice had gone out. They will appear on the next invoice raised.",
+          lines: catchUp.map(l => `${l.description} — ${money(Number(l.amount) || 0)}`),
+        }
+      : undefined
+
     if (!summary) {
       return {
         owner: ownerLabel(match),
         period: `Q${quarter} ${year}`,
         grazing,
         expenses: { note: `No ranch expenses are allocated to ${ownerLabel(match)} for Q${quarter} ${year} yet.` },
+        catch_up_owed: catchUpBlock,
         invoices: touching.length ? touching : undefined,
       }
     }
@@ -688,14 +702,7 @@ const ownerBill: RancherTool = {
       // Owed, but not on any invoice yet: it lands on the next one raised.
       // Left out of the figures above because nothing has been billed, and
       // shown here because "what does Doug owe" is wrong without it.
-      catch_up_owed: catchUp.length
-        ? {
-            total: money(catchUpTotal),
-            why: 'Grazing is billed a quarter ahead, so these became billable after that ' +
-                 'quarter\'s invoice had gone out. They will appear on the next invoice raised.',
-            lines: catchUp.map(l => `${l.description} — ${money(Number(l.amount) || 0)}`),
-          }
-        : undefined,
+      catch_up_owed: catchUpBlock,
       bill_total: money(summary.total + grazingBilled + catchUpTotal),
       how_it_works:
         `Q${quarter} grazing is charged ahead on the Q${quarter} invoice; Q${quarter} expenses are ` +
