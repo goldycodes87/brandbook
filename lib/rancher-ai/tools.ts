@@ -8,7 +8,8 @@ import {
   grazingForQuarter as quarterGrazingFee,
   calcOverlapDays, calcAnimalCost, calcPeriodLevelCost, getRateLabel,
 } from '@/lib/lease-calculations'
-import { loadOwnerHerd } from '@/lib/animal-shares'
+import { loadOwnerHerd, loadShares } from '@/lib/animal-shares'
+import { grazingCatchUp } from '@/lib/grazing-catchup'
 import {
   adjustEpd, AB_TRAITS, TRAIT_LABEL, TRAIT_COLUMN,
   TABLE_EDITION, TABLE_SOURCE, TABLE_URL, type AbTrait,
@@ -517,11 +518,19 @@ async function grazingForQuarter(
       ? `${q.head} head`
       : `${q.fullUnits} full units of ${q.head} head` +
         (q.pairCalves ? `, ${q.pairCalves} pair calf${q.pairCalves === 1 ? '' : 's'} billing with their dams` : '') +
-        (q.partCharges.length ? `, ${q.partCharges.length} weaned part-way through` : ''),
-    // A calf weaned inside the quarter is charged from the day it came off its
-    // dam, so the part charge is shown rather than hidden in a head count.
+        (q.partCharges.length ? `, ${q.partCharges.length} billed part of the quarter` : '') +
+        (q.partShares.length ? `, ${q.partShares.length} owned in part` : ''),
+    // Every head that is not a whole unit is named. A head count of "9 full
+    // units of 10 head" with no account of the tenth is the sort of answer
+    // that sends somebody hunting for a bug.
     part_quarter: q.partCharges.length
-      ? q.partCharges.map(p => `${p.label} ${p.reason === 'weaned' ? 'weaned' : 'joined the herd'} ${p.from} — ${p.months} of 3 months, ${money(p.amount)}`)
+      ? q.partCharges.map(p =>
+          `${p.label} ${p.reason === 'weaned' ? 'weaned' : 'joined the herd'} ${p.from} — ` +
+          `${p.months} of 3 months, ${money(p.amount)}`)
+      : undefined,
+    owned_in_part: q.partShares.length
+      ? q.partShares.map(p =>
+          `${p.label} — ${(p.share * 100).toFixed(0)}% share, owned jointly, ${money(p.amount)} for the quarter`)
       : undefined,
     why: `No invoice has been raised carrying ${period} grazing. At today's head count it would be ${money(q.total)}.`,
   }
@@ -586,6 +595,24 @@ const ownerBill: RancherTool = {
       { id: match.id, label: ownerLabel(match), is_self: match.is_self },
       quarter, year, invoices,
     )
+
+    // What earlier quarters turned out to be worth once a calf was weaned or
+    // an animal arrived after their invoice had gone out. Computed by the same
+    // function the invoice generator uses, so this cannot quote a figure the
+    // bill then disagrees with. It appears on the NEXT invoice raised.
+    const { data: rateRow } = await supabase
+      .from('grazing_contracts')
+      .select('rate_per_head_month')
+      .eq('owner_id', match.id)
+      .eq('is_active', true)
+      .maybeSingle()
+    const theirRate = Number((rateRow as { rate_per_head_month: number | null } | null)?.rate_per_head_month ?? 0)
+
+    const { start: thisQStart } = quarterBounds(quarter, year)
+    const catchUp = theirRate > 0 && !match.is_self
+      ? await grazingCatchUp(supabase, match.id, thisQStart, theirRate)
+      : []
+    const catchUpTotal = Math.round(catchUp.reduce((t, l) => t + (Number(l.amount) || 0), 0) * 100) / 100
 
     // Invoices that touch this quarter from either side, so the whole-invoice
     // totals are visible and a section subtotal can never be mistaken for one.
@@ -658,7 +685,18 @@ const ownerBill: RancherTool = {
         paid:     money(summary.paid),
         total:    money(summary.total),
       },
-      bill_total: money(summary.total + grazingBilled),
+      // Owed, but not on any invoice yet: it lands on the next one raised.
+      // Left out of the figures above because nothing has been billed, and
+      // shown here because "what does Doug owe" is wrong without it.
+      catch_up_owed: catchUp.length
+        ? {
+            total: money(catchUpTotal),
+            why: 'Grazing is billed a quarter ahead, so these became billable after that ' +
+                 'quarter\'s invoice had gone out. They will appear on the next invoice raised.',
+            lines: catchUp.map(l => `${l.description} — ${money(Number(l.amount) || 0)}`),
+          }
+        : undefined,
+      bill_total: money(summary.total + grazingBilled + catchUpTotal),
       how_it_works:
         `Q${quarter} grazing is charged ahead on the Q${quarter} invoice; Q${quarter} expenses are ` +
         'charged behind, on the NEXT quarter\'s invoice. One invoice therefore carries two different ' +
@@ -1053,6 +1091,162 @@ const leaseEstimate: RancherTool = {
         ? 'Reckoned at one animal unit a head. A bull counts 1.5 and a yearling 0.75, so the real ' +
           'figure moves with what is actually turned out.'
         : undefined,
+    }
+  },
+}
+
+/**
+ * What an owner's cattle cost him, and where each came from.
+ *
+ * The fields have been on the animal all along — purchase_date, purchase_price,
+ * vendor, fmv_at_transfer — and nothing read them back. animal_detail did not
+ * carry them and find_animals did not either, so "what did I pay for Doug's
+ * cows and who from" could not be answered through the connector at all, for
+ * data that was sitting right there.
+ *
+ * Two ways an animal arrives and both are shown, because they are different
+ * money: BOUGHT, at a purchase price from a vendor, and TRANSFERRED from
+ * another owner here, at the value agreed at transfer. Home-raised animals
+ * cost nothing to acquire and say so rather than showing a blank.
+ */
+const purchaseReport: RancherTool = {
+  spec: {
+    name: 'purchase_report',
+    description:
+      "What an owner's cattle cost and where they came from: date bought, who from, price, and " +
+      "for an animal that came from another owner here, the value it transferred at. " +
+      "Use for 'what has Doug bought', 'what did we pay for his cows', 'give me a buyer's report " +
+      "for P&L'. Totals what was spent. Omit the owner for the whole herd.",
+    input_schema: {
+      type: 'object',
+      properties: {
+        owner:  { type: 'string', description: "Whose cattle, as the rancher says it. Omit for every animal." },
+        when:   { type: 'string', description: "Limit to animals acquired in a period: '2026', 'Q2', 'May'. Optional." },
+        status: { type: 'string', enum: ['active', 'sold', 'deceased', 'transferred', 'harvested'], description: 'Defaults to every status.' },
+      },
+    },
+  },
+  async run(input, ctx) {
+    const supabase = createAdminClient()
+    const labels = await ownerLabels(supabase)
+
+    let ownerId: string | null = null
+    let ownerName = ''
+    let ownerIsRanch = false
+    if (str(input.owner)) {
+      const { match, candidates } = await matchOwner(supabase, str(input.owner))
+      if (!match) {
+        return candidates.length
+          ? { note: `More than one owner matches "${str(input.owner)}"`, candidates: candidates.map(ownerLabel) }
+          : { note: `No owner matches "${str(input.owner)}"` }
+      }
+      ownerId = match.id
+      ownerName = ownerLabel(match)
+      ownerIsRanch = ownedByRanch(match)
+    }
+
+    let range: { start: string; end: string; label: string } | null = null
+    if (str(input.when)) {
+      range = resolveRange(str(input.when), ctx.today)
+      if (!range) return { note: `I could not read "${str(input.when)}" as a time period.` }
+    }
+
+    // Co-owned animals count for every owner who holds a share of them.
+    let sharedIds: string[] = []
+    if (ownerId) {
+      const { data: sh } = await supabase
+        .from('animal_shares').select('animal_id').eq('owner_id', ownerId).is('effective_to', null)
+      sharedIds = [...new Set(((sh ?? []) as Array<{ animal_id: string }>).map(r => r.animal_id))]
+    }
+
+    let q = supabase
+      .from('animals')
+      .select('id, tag_number, ear_tag_color, name, sex, breed, status, owner_id, ' +
+              'origin, purchase_date, purchase_price, vendor, fmv_at_transfer')
+      .order('purchase_date', { ascending: false, nullsFirst: false })
+      .limit(300)
+
+    if (ownerId) {
+      q = sharedIds.length
+        ? q.or(`owner_id.eq.${ownerId},id.in.(${sharedIds.join(',')})`)
+        : (ownerIsRanch ? q.or(`owner_id.is.null,owner_id.eq.${ownerId}`) : q.eq('owner_id', ownerId))
+    }
+    if (str(input.status)) {
+      const st = asAnimalStatus(str(input.status))
+      if (st) q = q.eq('status', st)
+    }
+
+    const { data, error } = await q
+    if (error) return { error: error.message }
+
+    type Row = {
+      id: string; tag_number: string | null; ear_tag_color: string | null; name: string | null
+      sex: string | null; breed: string | null; status: string | null; owner_id: string | null
+      origin: string | null; purchase_date: string | null; purchase_price: number | null
+      vendor: string | null; fmv_at_transfer: number | null
+    }
+    let rows = (data ?? []) as unknown as Row[]
+
+    if (range) {
+      rows = rows.filter(r => r.purchase_date && r.purchase_date >= range!.start && r.purchase_date <= range!.end)
+    }
+
+    // Shares, so a half-owned animal reports what THIS owner's half cost.
+    const shares = ownerId ? await loadShares(supabase, rows.map(r => r.id), ctx.today) : new Map()
+
+    let spent = 0
+    const animals = rows.map(r => {
+      const mine = shares.get(r.id)
+      const whole = mine?.reduce((t: number, x: { pct: number }) => t + x.pct, 0) ?? 0
+      const held = mine && whole > 0
+        ? (mine.find((x: { owner_id: string }) => x.owner_id === ownerId)?.pct ?? 0) / whole
+        : 1
+
+      const price = r.purchase_price != null ? Number(r.purchase_price) : null
+      const theirs = price != null ? Math.round(price * held * 100) / 100 : null
+      if (theirs != null) spent += theirs
+
+      return {
+        tag: `#${r.tag_number}${r.ear_tag_color ? ` ${r.ear_tag_color}` : ''}`,
+        name: r.name || null,
+        sex: r.sex,
+        breed: r.breed,
+        status: r.status,
+        owner: r.owner_id ? (labels.byId.get(r.owner_id) ?? 'unknown owner') : labels.ranch,
+        // Said plainly, because a blank price on a home-raised calf is not a
+        // gap in the records and a blank on a purchased cow is.
+        how_acquired: r.origin === 'home_raised'
+          ? 'Born here — nothing paid'
+          : r.origin === 'purchased' ? 'Bought' : 'Not recorded',
+        bought_on: r.purchase_date,
+        bought_from: r.vendor,
+        price: price != null ? money(price) : null,
+        this_owners_share_of_price: held < 1 && theirs != null
+          ? `${money(theirs)} (${(held * 100).toFixed(0)}% of ${money(price!)})`
+          : undefined,
+        value_at_transfer: r.fmv_at_transfer != null ? money(Number(r.fmv_at_transfer)) : undefined,
+        // Worth naming rather than leaving the reader to notice a blank.
+        missing: r.origin === 'purchased' && (price == null || !r.purchase_date || !r.vendor)
+          ? [
+              price == null ? 'price' : null,
+              !r.purchase_date ? 'date bought' : null,
+              !r.vendor ? 'who from' : null,
+            ].filter(Boolean).join(', ') + ' not recorded'
+          : undefined,
+      }
+    })
+
+    return {
+      owner: ownerName || 'the whole herd',
+      period: range?.label ?? 'everything on file',
+      count: animals.length,
+      total_paid: money(Math.round(spent * 100) / 100),
+      animals,
+      note: animals.length === 0 ? 'Nothing matched that.' : undefined,
+      caveat:
+        'Purchase price is what was paid to acquire the animal. An animal that came from another ' +
+        'owner here shows value_at_transfer instead, which is the figure the two of them agreed — ' +
+        'not a price paid to an outside seller.',
     }
   },
 }
@@ -2089,6 +2283,7 @@ export const RANCHER_TOOLS: RancherTool[] = [
   listExpenses,
   grazingHistory,
   leaseEstimate,
+  purchaseReport,
   listReminders,
   searchSires,
   ...proposeTools,
