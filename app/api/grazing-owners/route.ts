@@ -3,12 +3,25 @@ export const dynamic = 'force-dynamic'
 import { NextRequest, NextResponse } from 'next/server'
 import { createAdminClient } from '@/lib/supabase/admin'
 
-export async function GET() {
+/**
+ * The owners you can pick from — current ones by default.
+ *
+ * An archived owner is someone who has gone: Andy Holloman sold out and has no
+ * cattle here, but his id is on 35 grazing records, 34 allocations and two paid
+ * invoices, so he is never deleted. He is simply not offered when you are
+ * choosing who to bill or whose animal this is. Anything that reads history
+ * looks the owner up by id and is unaffected.
+ *
+ * `?include_archived=1` brings them back, for the screen that manages them.
+ */
+export async function GET(req: NextRequest) {
   const supabase = createAdminClient()
-  const { data, error } = await supabase
-    .from('grazing_owners')
-    .select('*')
-    .order('name', { ascending: true })
+  const includeArchived = new URL(req.url).searchParams.get('include_archived') === '1'
+
+  let q = supabase.from('grazing_owners').select('*').order('name', { ascending: true })
+  if (!includeArchived) q = q.is('archived_at', null)
+
+  const { data, error } = await q
   if (error) return NextResponse.json({ error: error.message }, { status: 500 })
   return NextResponse.json({ data: data ?? [] })
 }

@@ -1246,6 +1246,7 @@ export type Database = {
       grazing_owners: {
         Row: {
           address: string | null
+          archived_at: string | null
           billing_address: string | null
           billing_rate: number | null
           billing_type: string | null
@@ -1277,6 +1278,7 @@ export type Database = {
         ComputedFields: never
         Insert: {
           address?: string | null
+          archived_at?: string | null
           billing_address?: string | null
           billing_rate?: number | null
           billing_type?: string | null
@@ -1307,6 +1309,7 @@ export type Database = {
         }
         Update: {
           address?: string | null
+          archived_at?: string | null
           billing_address?: string | null
           billing_rate?: number | null
           billing_type?: string | null

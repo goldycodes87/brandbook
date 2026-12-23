@@ -41,12 +41,18 @@ export async function GET() {
         grazing_owners ( id, name, company_name, owner_name )
       `)
       .eq('ranch_id', s.ranchId ?? '')
-      .neq('status', 'revoked')
+      // Revoked people are listed, not hidden. Hiding them made REVOKE a
+      // one-way door: the status is reversible in this API, but once somebody
+      // dropped off the screen there was no way back to them short of a
+      // database console. Somebody who comes back should be two presses away.
       .order('invited_at', { ascending: true }),
     supabase
       .from('grazing_owners')
       .select('id, name, company_name, owner_name')
       .eq('is_self', false)
+      // Archived owners cannot be given a new login, so they are not offered
+      // as a herd to invite somebody onto. Reinstate the owner first.
+      .is('archived_at', null)
       .order('company_name'),
   ])
 

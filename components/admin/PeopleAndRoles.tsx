@@ -215,7 +215,11 @@ export function PeopleAndRoles() {
                   {p.hasPassword
                     ? <Badge variant="info">Password</Badge>
                     : <Badge variant="neutral">Magic link</Badge>}
-                  {!p.accepted     && <Badge variant="warning">Not accepted</Badge>}
+                  {/* Said first and plainly: this login does not work right
+                      now, and the rest of the row's badges are about an
+                      account that cannot be used until it is reinstated. */}
+                  {p.status === 'revoked' && <Badge variant="warning">Revoked — cannot sign in</Badge>}
+                  {!p.accepted && p.status !== 'revoked' && <Badge variant="warning">Not accepted</Badge>}
                   {p.accepted && !p.onboarded && <Badge variant="warning">Setup unfinished</Badge>}
                   {p.onboarded     && <Badge variant="success">Set up</Badge>}
                 </div>
@@ -272,14 +276,26 @@ export function PeopleAndRoles() {
                     {roles.map(r => <option key={r.value} value={r.value}>{r.label}</option>)}
                   </Select>
                 )}
-                <Button intent="ghost" size="sm" loading={busy === `link-${p.id}`}
-                        onClick={() => showLink(p.id)}>
-                  PORTAL LINK
-                </Button>
-                <Button intent="ghost" size="sm" loading={busy === p.id}
-                        onClick={() => change(p.id, { status: 'revoked' })}>
-                  REVOKE
-                </Button>
+                {/* A revoked login is kept, not deleted, so it can be put
+                    back. Showing the person with REINSTATE is what makes
+                    REVOKE safe to press. */}
+                {p.status === 'revoked' ? (
+                  <Button intent="primary" size="sm" loading={busy === p.id}
+                          onClick={() => change(p.id, { status: 'active' })}>
+                    REINSTATE
+                  </Button>
+                ) : (
+                  <>
+                    <Button intent="ghost" size="sm" loading={busy === `link-${p.id}`}
+                            onClick={() => showLink(p.id)}>
+                      PORTAL LINK
+                    </Button>
+                    <Button intent="ghost" size="sm" loading={busy === p.id}
+                            onClick={() => change(p.id, { status: 'revoked' })}>
+                      REVOKE
+                    </Button>
+                  </>
+                )}
               </div>
             </div>
           </PanelSection>
