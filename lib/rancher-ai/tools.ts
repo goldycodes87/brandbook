@@ -10,6 +10,7 @@ import {
 } from '@/lib/lease-calculations'
 import { loadOwnerHerd, loadShares } from '@/lib/animal-shares'
 import { grazingCatchUp } from '@/lib/grazing-catchup'
+import { grazingCredits } from '@/lib/grazing-credit'
 import { buildReport, OWNER_REPORTS, REPORT_KINDS, type ReportKind } from '@/lib/ranch-reports'
 import { generateReportPdfBuffer } from '@/lib/generate-invoice-pdf'
 import { uploadToR2 } from '@/lib/r2'
@@ -419,7 +420,7 @@ const calvingSchedule: RancherTool = {
   },
 }
 
-type InvoiceLine = { description?: string | null; amount?: number | null; quantity?: number | null; unit_price?: number | null }
+type InvoiceLine = { description?: string | null; amount?: number | null; quantity?: number | null; unit_price?: number | null; is_header?: boolean }
 
 type InvoiceRow = {
   invoice_number: string | null
@@ -472,7 +473,7 @@ async function grazingForQuarter(
     .filter(i => i.invoice_quarter === quarter && (i.period_start ?? '').slice(0, 4) === String(year))
     .flatMap(i =>
       (Array.isArray(i.line_items) ? (i.line_items as InvoiceLine[]) : [])
-        .filter(l => GRAZING_LINE.test(String(l.description ?? '')))
+        .filter(l => !l.is_header && GRAZING_LINE.test(String(l.description ?? '')))
         .map(l => ({
           amount:   money(Number(l.amount) || 0),
           head:     l.quantity ?? null,
@@ -547,6 +548,9 @@ function quarterBounds(quarter: number, year: number): { start: string; end: str
   return { start: start.toISOString().slice(0, 10), end: end.toISOString().slice(0, 10) }
 }
 
+/** Money that may be owed the other way. */
+const signed = (n: number) => (n < 0 ? `-${money(-n)}` : money(n))
+
 const ownerBill: RancherTool = {
   spec: {
     name: 'owner_bill',
@@ -554,7 +558,8 @@ const ownerBill: RancherTool = {
       "What an owner owes for a quarter, as it stands right now. Use for 'how much is the expected bill " +
       "for Q3 for Andy Holloman'. Returns BOTH halves of the bill: the grazing fee " +
       '(head count times the per-head-month rate — billed a quarter ahead) and the share of ranch ' +
-      'expenses, which are billed a quarter behind. Separates what has been invoiced from what is ' +
+      'expenses, which are billed a quarter behind, plus any grazing credit for an animal that left ' +
+      'partway through a quarter already paid for. Separates what has been invoiced from what is ' +
       'still pending, because pending can still change.',
     input_schema: {
       type: 'object',
@@ -617,6 +622,21 @@ const ownerBill: RancherTool = {
       : []
     const catchUpTotal = Math.round(catchUp.reduce((t, l) => t + (Number(l.amount) || 0), 0) * 100) / 100
 
+    // Paid ahead for an animal that then left. Unlike the catch-up this looks at
+    // the quarter being asked about as well: Doug sells a calf in February and
+    // the question in March is about the quarter he sold it in.
+    const nextQStart = quarter === 4 ? `${year + 1}-01-01` : `${year}-${String(quarter * 3 + 1).padStart(2, '0')}-01`
+    const credits = match.is_self ? [] : await grazingCredits(supabase, match.id, nextQStart)
+    const creditTotal = Math.round(credits.reduce((t, l) => t + (Number(l.amount) || 0), 0) * 100) / 100
+    const creditBlock = credits.length
+      ? {
+          total: signed(creditTotal),
+          why: 'Grazing was paid ahead for these and they left partway through. It comes off the next ' +
+               'invoice raised. Grazing only: hay and other costs are billed behind, by days actually here.',
+          lines: credits.map(l => `${l.description} — ${signed(Number(l.amount) || 0)}`),
+        }
+      : undefined
+
     // Invoices that touch this quarter from either side, so the whole-invoice
     // totals are visible and a section subtotal can never be mistaken for one.
     const touching = invoices
@@ -626,7 +646,7 @@ const ownerBill: RancherTool = {
       )
       .map(i => {
         const lines = Array.isArray(i.line_items) ? (i.line_items as InvoiceLine[]) : []
-        const hasGrazing = lines.some(l => GRAZING_LINE.test(String(l.description ?? '')))
+        const hasGrazing = lines.some(l => !l.is_header && GRAZING_LINE.test(String(l.description ?? '')))
         return {
           invoice: i.invoice_number,
           status:  i.status,
@@ -663,6 +683,7 @@ const ownerBill: RancherTool = {
         grazing,
         expenses: { note: `No ranch expenses are allocated to ${ownerLabel(match)} for Q${quarter} ${year} yet.` },
         catch_up_owed: catchUpBlock,
+        grazing_credit: creditBlock,
         invoices: touching.length ? touching : undefined,
       }
     }
@@ -706,7 +727,8 @@ const ownerBill: RancherTool = {
       // Left out of the figures above because nothing has been billed, and
       // shown here because "what does Doug owe" is wrong without it.
       catch_up_owed: catchUpBlock,
-      bill_total: money(summary.total + grazingBilled + catchUpTotal),
+      grazing_credit: creditBlock,
+      bill_total: signed(summary.total + grazingBilled + catchUpTotal + creditTotal),
       how_it_works:
         `Q${quarter} grazing is charged ahead on the Q${quarter} invoice; Q${quarter} expenses are ` +
         'charged behind, on the NEXT quarter\'s invoice. One invoice therefore carries two different ' +

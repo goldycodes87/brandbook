@@ -8,6 +8,7 @@ import { fmtDate } from '@/lib/format'
 import { grazingForQuarter } from '@/lib/lease-calculations'
 import { loadOwnerHerd } from '@/lib/animal-shares'
 import { grazingCatchUp } from '@/lib/grazing-catchup'
+import { grazingCredits } from '@/lib/grazing-credit'
 import { buildExpenseSections, invoiceTotal, type LineItem } from '@/lib/invoice-line-items'
 
 /** Last day of the quarter a date falls in. Grazing lines are keyed by first day. */
@@ -117,6 +118,7 @@ export async function POST(req: NextRequest) {
         unit_price:  monthlyRate,
         amount:      Math.round(billableUnits * Number(monthlyRate) * 3 * 100) / 100,
         grazing_for: bStart,
+        grazing_head: grazing.fullHead.map(h => ({ ...h, share: 1, from: bStart })),
       })
     }
 
@@ -136,6 +138,7 @@ export async function POST(req: NextRequest) {
         unit_price:  Number(monthlyRate),
         amount:      part.amount,
         grazing_for: bStart,
+        grazing_head: [{ id: part.id, label: part.label, share: part.share, from: bStart }],
       })
     }
 
@@ -151,6 +154,7 @@ export async function POST(req: NextRequest) {
         amount:     part.amount,
         grazing_for: bStart,
         weaned_calf: part.label,
+        grazing_head: [{ id: part.id, label: part.label, share: part.share, from: part.from }],
       })
     }
   }
@@ -177,6 +181,25 @@ export async function POST(req: NextRequest) {
       amount: Math.round(catchUpLines.reduce((t, l) => t + l.amount, 0) * 100) / 100,
       is_subtotal: true,
     })
+  }
+
+  // ── Grazing credit ──────────────────────────────────────────────────────────
+  //
+  // Paid ahead for an animal that has since gone. This runs on an expenses-only
+  // invoice too: the owner who has just sold out is the one most likely to be
+  // owed something, and it may be the last invoice he gets.
+  let creditLines: LineItem[]
+  try {
+    creditLines = await grazingCredits(supabase, owner_id, bStart)
+  } catch (err) {
+    return NextResponse.json({ error: (err as Error).message }, { status: 500 })
+  }
+  if (creditLines.length > 0) {
+    lineItems.push(
+      { description: 'GRAZING CREDIT', quantity: null, unit_price: null, amount: 0, is_header: true },
+      ...creditLines,
+      { description: 'Subtotal', quantity: null, unit_price: null, amount: invoiceTotal(creditLines), is_subtotal: true },
+    )
   }
 
   // ── Step 5: Expense quarter — every owner's share, computed once ─────────────

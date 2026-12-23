@@ -7,20 +7,20 @@ export function fmtDate(d: string | null | undefined): string {
 
 export function fmtMoney(n: number | null | undefined): string {
   if (n == null) return '—'
-  return '$' + Number(n).toLocaleString('en-US', {
+  return (Number(n) < 0 ? '-$' : '$') + Math.abs(Number(n)).toLocaleString('en-US', {
     minimumFractionDigits: 0, maximumFractionDigits: 0,
   })
 }
 
 export function fmtMoneyDecimals(n: number | null | undefined): string {
   if (n == null) return '—'
-  return '$' + Number(n).toLocaleString('en-US', {
+  return (Number(n) < 0 ? '-$' : '$') + Math.abs(Number(n)).toLocaleString('en-US', {
     minimumFractionDigits: 2, maximumFractionDigits: 2,
   })
 }
 
 export function fmtMoneyZero(n: number | null | undefined): string {
-  return '$' + Number(n || 0).toLocaleString('en-US', {
+  return (Number(n) < 0 ? '-$' : '$') + Math.abs(Number(n || 0)).toLocaleString('en-US', {
     minimumFractionDigits: 0, maximumFractionDigits: 0,
   })
 }

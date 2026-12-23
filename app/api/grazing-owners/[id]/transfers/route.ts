@@ -3,6 +3,7 @@ export const dynamic = 'force-dynamic'
 import { NextRequest, NextResponse } from 'next/server'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { selfOwnerId } from '@/lib/ranch-owned'
+import { handOverGrazing } from '@/lib/grazing-end'
 import { notifyTransfer } from '@/lib/notify-transactions'
 import { describeAnimal } from '@/lib/animal-label'
 import { fmtDate } from '@/lib/format'
@@ -84,45 +85,8 @@ export async function POST(req: NextRequest, { params }: Params) {
   // the transfer date and the buyer's begins the day after, which puts the
   // boundary exactly where the money changes hands and leaves neither quarter
   // counted twice.
-  const { data: openRows } = await supabase
-    .from('grazing_assignments')
-    .select('id, lease_id, start_date')
-    .eq('animal_id', animal_id)
-    .is('end_date', null)
-
-  const open = (openRows ?? []) as Array<{ id: string; lease_id: string | null; start_date: string }>
-  const dayAfter = new Date(`${on}T00:00:00Z`)
-  dayAfter.setUTCDate(dayAfter.getUTCDate() + 1)
-  const nextDay = dayAfter.toISOString().slice(0, 10)
-
-  let reopened = 0
-  for (const row of open) {
-    // An assignment that had not started yet belongs wholly to the buyer;
-    // moving its owner is right and splitting it would leave a zero-day row.
-    if (row.start_date > on) {
-      await supabase.from('grazing_assignments')
-        .update({ owner_id: buyerOwnerId }).eq('id', row.id)
-      continue
-    }
-
-    await supabase.from('grazing_assignments')
-      .update({ end_date: on, removal_reason: 'ownership transfer' })
-      .eq('id', row.id)
-
-    // A lease is required on an assignment; an open row without one is not
-    // something this should invent a replacement for.
-    if (!row.lease_id) continue
-
-    const { error: reErr } = await supabase.from('grazing_assignments').insert({
-      animal_id,
-      lease_id:   row.lease_id,
-      start_date: nextDay,
-      end_date:   null,
-      owner_id:   buyerOwnerId,
-      notes:      `Opened on transfer from ${id}`,
-    })
-    if (!reErr) reopened++
-  }
+  const handed = await handOverGrazing(supabase, animal_id, on, buyerOwnerId, `Opened on transfer from ${id}`)
+  if (handed.error) console.error('[transfers] failed to hand over grazing:', handed.error)
 
   // ── Tell both sides ─────────────────────────────────────────────────────────
   //
@@ -198,7 +162,7 @@ export async function POST(req: NextRequest, { params }: Params) {
   }
 
   return NextResponse.json(
-    { data, grazing: { closed: open.length, reopened, effective: on }, notified },
+    { data, grazing: { closed: handed.closed, reopened: handed.reopened, effective: on }, notified },
     { status: 201 },
   )
 }

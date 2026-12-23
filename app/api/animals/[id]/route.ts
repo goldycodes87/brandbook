@@ -10,6 +10,7 @@ export const dynamic = 'force-dynamic'
 
 import { NextRequest, NextResponse } from 'next/server'
 import { createAdminClient } from '@/lib/supabase/admin'
+import { endGrazing, hasLeft } from '@/lib/grazing-end'
 import type { Update } from '@/lib/supabase/admin'
 
 type Params = { params: Promise<{ id: string }> }
@@ -311,20 +312,15 @@ export async function PATCH(req: NextRequest, { params }: Params) {
   // so an assignment left open keeps billing animal-days for an animal that is
   // gone. DispositionSheet routes deceased and transferred through here rather
   // than through /sell, so this is the choke point that catches both.
-  const LEFT_HERD = ['sold', 'deceased', 'transferred', 'harvested']
-  if (typeof updateData.status === 'string' && LEFT_HERD.includes(updateData.status)) {
+  if (typeof updateData.status === 'string' && hasLeft(updateData.status)) {
     const endedOn =
       (typeof updateData.disposition_date === 'string' && updateData.disposition_date) ||
       new Date().toISOString().slice(0, 10)
 
-    const { error: grazeErr } = await supabase
-      .from('grazing_assignments')
-      .update({ end_date: endedOn })
-      .eq('animal_id', id)
-      .is('end_date', null)
+    const { error: grazeErr } = await endGrazing(supabase, id, endedOn)
 
     // Non-fatal: the disposition itself is recorded either way.
-    if (grazeErr) console.error('[animals PATCH] failed to close grazing assignment:', grazeErr.message)
+    if (grazeErr) console.error('[animals PATCH] failed to close grazing assignment:', grazeErr)
   }
 
   return NextResponse.json(data)

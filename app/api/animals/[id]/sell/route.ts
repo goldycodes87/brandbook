@@ -2,6 +2,7 @@ export const dynamic = 'force-dynamic'
 
 import { NextRequest, NextResponse } from 'next/server'
 import { createAdminClient } from '@/lib/supabase/admin'
+import { endGrazing, handOverGrazing } from '@/lib/grazing-end'
 import { notifySale } from '@/lib/notify-transactions'
 import { describeAnimal } from '@/lib/animal-label'
 import type { SaleLine, AppliedFee } from '@/lib/sale-fees'
@@ -65,6 +66,9 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
       })
       .eq('id', id)
     if (updateErr) return NextResponse.json({ error: updateErr.message }, { status: 500 })
+
+    const handed = await handOverGrazing(supabase, id, sale_date, buyer_owner_id, 'Opened on sale to another owner here')
+    if (handed.error) console.error('[animals/sell] failed to hand over grazing:', handed.error)
   } else {
     // External sale — remove from active herd
     const { error: updateErr } = await supabase
@@ -84,13 +88,9 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     // grazing_assignments, not by animals.status, so an assignment left open
     // kept accruing animal-days for an animal that was gone -- overcharging
     // his owner and undercharging everyone else for the rest of the quarter.
-    const { error: grazeErr } = await supabase
-      .from('grazing_assignments')
-      .update({ end_date: sale_date })
-      .eq('animal_id', id)
-      .is('end_date', null)
-    if (grazeErr) {
-      console.error('[animals/sell] failed to close grazing assignment:', grazeErr.message)
+    const grazing = await endGrazing(supabase, id, sale_date)
+    if (grazing.error) {
+      console.error('[animals/sell] failed to close grazing assignment:', grazing.error)
     }
   }
 

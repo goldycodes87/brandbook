@@ -9,6 +9,7 @@ import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { ContextBanner } from '@/components/ui/ContextBanner'
 import { apiGet, apiPost, apiPatch } from '@/lib/fetch'
 import { fmtMoneyDecimals as fmtMoney } from '@/lib/format'
+import { invoiceTotal, resubtotal, type LineItem as StoredLine } from '@/lib/invoice-line-items'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -36,6 +37,12 @@ interface ExpenseCategory {
 interface LineItem {
   description: string
   amount: string
+  /**
+   * The line as stored. Everything on it that this form does not show (which
+   * quarter, which animals, what is a header) has to survive an edit, or the
+   * invoice total counts its subtotals and later credits lose track of it.
+   */
+  stored?: Partial<StoredLine>
 }
 
 interface ExpenseSplit {
@@ -112,9 +119,10 @@ export function InvoiceForm({ mode, initialData, onSuccess, onCancel }: InvoiceF
   const [dueDate, setDueDate]         = useState((initialData?.due_date as string) ?? '')
   const [notes, setNotes]             = useState((initialData?.notes as string) ?? '')
   const [lineItems, setLineItems]     = useState<LineItem[]>(
-    ((initialData?.line_items as Array<{ description: string; amount: number }>) ?? []).map(li => ({
+    ((initialData?.line_items as StoredLine[]) ?? []).map(li => ({
       description: li.description,
       amount: String(li.amount),
+      stored: li,
     }))
   )
   const [expenses, setExpenses]       = useState<ExpenseSplit[]>(
@@ -171,7 +179,10 @@ export function InvoiceForm({ mode, initialData, onSuccess, onCancel }: InvoiceF
   }, [periodEnd, mode, dueDate])
 
   // Totals
-  const lineTotal    = lineItems.reduce((s, li) => s + toNum(li.amount), 0)
+  const lines        = resubtotal(lineItems.map(li => ({
+    ...li.stored, description: li.description, amount: toNum(li.amount),
+  })))
+  const lineTotal    = invoiceTotal(lines)
   const expenseTotal = expenses.reduce((s, e) => s + toNum(e.owner_amount), 0)
   const grandTotal   = lineTotal + expenseTotal
 
@@ -241,7 +252,7 @@ export function InvoiceForm({ mode, initialData, onSuccess, onCancel }: InvoiceF
   // Line item helpers
   const addLineItem = () => setLineItems(prev => [...prev, { description: '', amount: '' }])
   const removeLineItem = (i: number) => setLineItems(prev => prev.filter((_, idx) => idx !== i))
-  const updateLineItem = (i: number, field: keyof LineItem, val: string) =>
+  const updateLineItem = (i: number, field: 'description' | 'amount', val: string) =>
     setLineItems(prev => prev.map((li, idx) => idx === i ? { ...li, [field]: val } : li))
 
   // Expense helpers
@@ -276,10 +287,7 @@ export function InvoiceForm({ mode, initialData, onSuccess, onCancel }: InvoiceF
         period_end:   periodEnd   || null,
         due_date:     dueDate     || null,
         notes:        notes       || null,
-        line_items: lineItems.filter(li => li.description).map(li => ({
-          description: li.description,
-          amount: toNum(li.amount),
-        })),
+        line_items: lines.filter(li => li.description),
         expense_splits: expenses.filter(e => e.description || e.owner_amount).map(e => ({
           category:     e.category,
           description:  e.description,
@@ -424,7 +432,13 @@ export function InvoiceForm({ mode, initialData, onSuccess, onCancel }: InvoiceF
         )}
 
         <div className="flex flex-col gap-2">
-          {lineItems.map((li, i) => (
+          {lineItems.map((li, i) => li.stored?.is_subtotal ? (
+            <p key={i} className="type-helper text-right" style={{ color: 'var(--text-muted)' }}>
+              {li.description}: {fmtMoney(lines[i].amount)}
+            </p>
+          ) : li.stored?.is_header ? (
+            <p key={i} className="type-helper font-semibold mt-2" style={{ color: 'var(--text-muted)' }}>{li.description}</p>
+          ) : (
             <div key={i} className="flex items-start gap-2">
               <div className="flex-1">
                 <Input
@@ -439,7 +453,6 @@ export function InvoiceForm({ mode, initialData, onSuccess, onCancel }: InvoiceF
                   <Input
                     type="number"
                     step="0.01"
-                    min="0"
                     value={li.amount}
                     onChange={e => updateLineItem(i, 'amount', e.target.value)}
                     placeholder="0.00"

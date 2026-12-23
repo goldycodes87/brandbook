@@ -145,6 +145,7 @@ export async function grazingCatchUp(
         amount:      part.amount,
         grazing_for: qStart,
         weaned_calf: part.label,
+        grazing_head: [{ id: part.id, label: part.label, share: part.share, from: part.from }],
       })
     }
   }

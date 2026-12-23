@@ -28,7 +28,7 @@ export async function POST(req: NextRequest, { params }: Params) {
   const logoUrl    = ranch?.logo_url    || ''
   const appUrl     = process.env.NEXT_PUBLIC_APP_URL || 'https://brandbook-zeta-eight.vercel.app'
 
-  const fmtMoney = (n: number) => '$' + Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+  const fmtMoney = (n: number) => (Number(n) < 0 ? '-$' : '$') + Math.abs(Number(n || 0)).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
   const fmtDate  = (d: string | null) => d
     ? new Date(d.slice(0, 10) + 'T00:00:00').toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' })
     : 'Upon Receipt'
@@ -40,9 +40,9 @@ export async function POST(req: NextRequest, { params }: Params) {
   const totalWithFee   = Math.round((baseAmount + surcharge) * 100) / 100
 
   // ── Square payment link ───────────────────────────────────────────────────
-  let paymentUrl: string | null = invoice.square_payment_link || null
+  let paymentUrl: string | null = baseAmount > 0 ? invoice.square_payment_link || null : null
 
-  if (!paymentUrl) {
+  if (!paymentUrl && baseAmount > 0) {
     try {
       // Forward the caller's session cookie — internal hop through the API gate.
       const plRes = await fetch(`${appUrl}/api/billing/${id}/square-link`, {

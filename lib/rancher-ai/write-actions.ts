@@ -1,6 +1,7 @@
 import type Anthropic from '@anthropic-ai/sdk'
 import { createAdminClient } from '@/lib/supabase/admin'
 import type { Update } from '@/lib/supabase/admin'
+import { endGrazing as stopGrazing, handOverGrazing, hasLeft } from '@/lib/grazing-end'
 import { asAnimalSex, asAnimalStatus } from '@/lib/db-enums'
 import { CALVING_LEAD_DAYS, GESTATION_DAYS } from '@/lib/preg-check-followup'
 // Taking an invoice back lives in its own file: these are the only actions the
@@ -331,10 +332,11 @@ const updateAnimal: WriteAction = {
     tag: TAG,
     which_color: S('Ear tag colour of the animal to change, when two share a tag number. Not a new value — use ear_tag_color for that.'),
     ...ANIMAL_EDITABLE,
+    left_on: D('With a status of deceased, harvested, sold or transferred: the day it left, which is when its grazing stops. Ask if it is not known. Defaults to today.'),
   },
   required: ['tag'],
 
-  async prepare(input, _ctx) {
+  async prepare(input, ctx) {
     const found = await resolveAnimal(str(input.tag) ?? '', str(input.which_color))
     if ('error' in found) return { error: found.error }
     const a = found.animal
@@ -374,9 +376,21 @@ const updateAnimal: WriteAction = {
       .map(([k, v]) => `${k.replace(/_/g, ' ')} → ${v === null ? '(cleared)' : String(v)}`)
       .join(', ')
 
+    // An animal that dies or is butchered is off the grass from that day: it
+    // stops earning a share of the hay, and its owner is credited the grazing
+    // he paid ahead. Both hang on the date, so it is read back.
+    let leftOn: string | null = null
+    // Already gone and only the reason is being corrected: its date stands.
+    const correcting = hasLeft(a.status) && input.left_on == null
+    if (hasLeft(changes.status as string | undefined) && !correcting) {
+      const when = input.left_on == null ? ctx.today : input.left_on
+      if (!isDate(when)) return { error: `"${input.left_on}" is not a date I can use for the day it left.` }
+      leftOn = when as string
+    }
+
     return {
-      summary: `Update ${label(a)}: ${described}`,
-      payload: { animal_id: a.id, changes },
+      summary: `Update ${label(a)}: ${described}${leftOn ? `, last day here ${leftOn}, grazing ends then` : ''}`,
+      payload: { animal_id: a.id, changes, left_on: leftOn },
     }
   },
 
@@ -399,12 +413,27 @@ const updateAnimal: WriteAction = {
       ;(update as any)[k] = v
     }
 
+    const n = Object.keys(update).length
+    if (hasLeft(update.status)) update.disposition = update.status
+    const leaving = hasLeft(update.status) && payload.left_on != null
+    if (leaving) {
+      if (!isDate(payload.left_on)) return { error: 'I need the day it left' }
+      update.disposition_date = payload.left_on as string
+    }
+
     const { error } = await db(ctx).from('animals').update(update).eq('id', animalId as string)
     if (error) return { error: error.message }
 
-    const n = Object.keys(update).length
+    let grazeNote = ''
+    if (leaving) {
+      const ended = await stopGrazing(db(ctx), animalId as string, payload.left_on as string)
+      grazeNote = ended.error
+        ? ` Still shows as grazing, though (${ended.error}) — close that by hand or the quarter splits wrong.`
+        : ended.closed > 0 ? ` Taken off the pasture as of ${payload.left_on}.` : ''
+    }
+
     return {
-      confirmation: `Updated — ${n} field${n === 1 ? '' : 's'} changed. It is in the animal's change log.`,
+      confirmation: `Updated — ${n} field${n === 1 ? '' : 's'} changed. It is in the animal's change log.${grazeNote}`,
       table: 'animals',
       rowId: animalId as string,
     }
@@ -840,16 +869,11 @@ const sellAnimal: WriteAction = {
     // everyone else for the rest of the quarter. The sell API route closes
     // these; this one did not, which is why #71 was still grazing Burgess Road
     // seven weeks after he was sold.
-    const { data: closed, error: grazeErr } = await db(ctx)
-      .from('grazing_assignments')
-      .update({ end_date: when })
-      .eq('animal_id', animalId)
-      .is('end_date', null)
-      .select('id')
+    const ended = await stopGrazing(db(ctx), animalId, when)
 
-    const grazeNote = grazeErr
-      ? ` Still shows as grazing, though (${grazeErr.message}) — close that by hand or the quarter splits wrong.`
-      : (closed ?? []).length > 0 ? ' Taken off the pasture as of that date.' : ''
+    const grazeNote = ended.error
+      ? ` Still shows as grazing, though (${ended.error}) — close that by hand or the quarter splits wrong.`
+      : ended.closed > 0 ? ' Taken off the pasture as of that date.' : ''
 
     return {
       confirmation: `Marked sold on ${when}.${moneyNote}${grazeNote}`,
@@ -3145,8 +3169,13 @@ const setOwnership: WriteAction = {
       const { error: ownErr } = await supabase
         .from('animals').update({ owner_id: shares[0].owner_id }).eq('id', animalId)
       if (ownErr) return { error: ownErr.message }
+
+      // With no shares left, whoever the grazing is stamped with is who pays,
+      // so it has to change hands too.
+      const handed = await handOverGrazing(supabase, animalId, closeOn, shares[0].owner_id, 'Opened on change of ownership')
       return {
-        confirmation: `${str(payload.label)} is wholly ${shares[0].name}'s from ${from}.`,
+        confirmation: `${str(payload.label)} is wholly ${shares[0].name}'s from ${from}.` +
+          (handed.error ? ` The grazing did NOT change over (${handed.error}).` : ''),
         table: 'animals',
         rowId: animalId,
       }

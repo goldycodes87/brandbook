@@ -2,6 +2,7 @@ export const dynamic = 'force-dynamic'
 
 import { NextRequest, NextResponse } from 'next/server'
 import { createAdminClient } from '@/lib/supabase/admin'
+import { endGrazing } from '@/lib/grazing-end'
 
 export async function POST(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const { id } = await params
@@ -35,6 +36,9 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     .eq('id', id)
 
   if (error) return NextResponse.json({ error: error.message }, { status: 500 })
+
+  const grazing = await endGrazing(supabase, id, harvest_date)
+  if (grazing.error) console.error('[animals/harvest] failed to close grazing assignment:', grazing.error)
 
   if (final_weight_lbs) {
     await supabase.from('weights').insert({

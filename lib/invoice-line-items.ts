@@ -32,6 +32,14 @@ export type LineItem = {
    * with no line already naming them against that quarter.
    */
   weaned_calf?: string
+  /**
+   * Every animal this grazing line charges for: the fraction billed, and the
+   * first day it was billed from. This is what an animal that leaves partway
+   * through is credited against, so the credit can only return what was paid.
+   */
+  grazing_head?: Array<{ id: string; label: string; share: number; from: string }>
+  /** On a credit line: the animal it is for, so it is never credited twice. */
+  grazing_credit?: string
 }
 
 /**
@@ -170,4 +178,18 @@ export function buildExpenseSections(
   section('OWNER SPECIFIC', ownItems)
 
   return out
+}
+
+/**
+ * Subtotals recomputed from the lines above them, after a hand edit. One left
+ * at its old figure prints a section that does not add up.
+ */
+export function resubtotal<T extends { amount: number; is_header?: boolean; is_subtotal?: boolean }>(items: T[]): T[] {
+  let running = 0
+  return items.map(i => {
+    if (i.is_header) { running = 0; return i }
+    if (i.is_subtotal) { const amount = round2(running); running = 0; return { ...i, amount } }
+    running += Number(i.amount) || 0
+    return i
+  })
 }

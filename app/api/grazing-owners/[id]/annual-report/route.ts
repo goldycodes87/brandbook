@@ -298,7 +298,7 @@ export async function generateAnnualReportPdf(id: string, year: number) {
   type Calf     = { tag_number: string; calf_sex?: string | null; dob?: string | null; birth_weight_lbs?: number | null; status?: string | null; disposition?: string | null }
   type Death    = { tag_number: string; disposition_date?: string | null; cause_of_death?: string | null }
   type Sale     = { animal_id: string; sale_date: string; buyer?: string | null; destination?: string | null; gross_proceeds?: number | null }
-  type LineItem = { description?: string | null; amount?: number | null; expense_type?: string | null; is_header?: boolean | null; is_subtotal?: boolean | null }
+  type LineItem = { description?: string | null; amount?: number | null; expense_type?: string | null; grazing_for?: string | null; is_header?: boolean | null; is_subtotal?: boolean | null }
   type Inv      = {
     invoice_number?: string | null; period_start?: string | null; period_end?: string | null
     total_amount?: number | null; status?: string | null
@@ -427,7 +427,7 @@ export async function generateAnnualReportPdf(id: string, year: number) {
   const groupOf = (li: LineItem) =>
     li.expense_type === 'shared' ? 'Herd share'
       : li.expense_type === 'owner_specific' || li.expense_type === 'animal_specific' ? 'Your animals'
-      : /^grazing/i.test(li.description ?? '') ? 'Grazing'
+      : li.grazing_for || /^grazing/i.test(li.description ?? '') ? 'Grazing'
       : 'Other'
 
   const ORDER = ['Grazing', 'Herd share', 'Your animals', 'Other']

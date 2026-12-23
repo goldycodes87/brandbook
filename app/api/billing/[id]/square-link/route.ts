@@ -21,6 +21,11 @@ export async function POST(_req: NextRequest, { params }: Params) {
 
   if (error || !invoice) return NextResponse.json({ error: 'Invoice not found' }, { status: 404 })
 
+  // Credits can bring an invoice to nothing, or below it. There is no card to charge.
+  if (Number(invoice.total_amount ?? 0) <= 0) {
+    return NextResponse.json({ error: 'Nothing is due on this invoice' }, { status: 400 })
+  }
+
   // eslint-disable-next-line @typescript-eslint/no-var-requires
   const { SquareClient, SquareEnvironment } = require('square') as {
     SquareClient: new (opts: { token: string; environment: string }) => {

@@ -2,6 +2,7 @@ export const dynamic = 'force-dynamic'
 
 import { NextRequest, NextResponse } from 'next/server'
 import { createAdminClient } from '@/lib/supabase/admin'
+import { invoiceTotal } from '@/lib/invoice-line-items'
 import type { Update } from '@/lib/supabase/admin'
 
 type Params = { params: Promise<{ id: string }> }
@@ -59,7 +60,7 @@ export async function PATCH(req: NextRequest, { params }: Params) {
     const li = (('line_items' in updates ? updates.line_items : cur?.line_items) as Array<{ amount: number }>) ?? []
     const es = (('expense_splits' in updates ? updates.expense_splits : cur?.expense_splits) as Array<{ owner_amount: number }>) ?? []
     updates.total_amount =
-      li.reduce((s, i) => s + (Number(i.amount) || 0), 0) +
+      invoiceTotal(li) +
       es.reduce((s, e) => s + (Number(e.owner_amount) || 0), 0)
   }
 

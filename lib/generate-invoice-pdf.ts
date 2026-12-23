@@ -48,7 +48,7 @@ async function fetchLogoImage(pdfDoc: PDFDocument, url: string): Promise<PDFImag
 }
 
 function fmt(n: number): string {
-  return '$' + Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+  return (Number(n) < 0 ? '-$' : '$') + Math.abs(Number(n || 0)).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
 }
 
 function fmtDate(d: string | null | undefined): string {
@@ -284,7 +284,8 @@ export async function generateInvoicePdfBuffer(invoiceId: string): Promise<Buffe
     if (li.unit_price != null) {
       rightText(page, font, fmt(Number(li.unit_price)), 10, xUp + COL_UP - 4, ty, GRAY)
     }
-    if (li.amount > 0) {
+    // A credit is negative and has to print; only a zero is left blank.
+    if (Number(li.amount) !== 0) {
       rightText(page, fontBold, fmt(li.amount), 10, xAmt + COL_AMT - 4, ty)
     }
 
@@ -308,7 +309,7 @@ export async function generateInvoicePdfBuffer(invoiceId: string): Promise<Buffe
   // Total due box
   y -= 14
   const totBoxH = 36
-  page.drawRectangle({ x: TOT_X - 8, y: y - totBoxH + 14, width: PW - M - TOT_X + 8, height: totBoxH, color: BG_GRAY })
+  page.drawRectangle({ x: TOT_X - 8, y: y - totBoxH + 8, width: PW - M - TOT_X + 8, height: totBoxH - 8, color: BG_GRAY })
   page.drawLine({ start: { x: TOT_X - 8, y }, end: { x: PW - M, y }, thickness: 2, color: RED })
   y -= 20
   page.drawText('TOTAL DUE', { x: TOT_X, y, size: 13, font: fontBold, color: DARK })
