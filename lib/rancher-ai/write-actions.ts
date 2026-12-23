@@ -244,6 +244,36 @@ async function resolveOwner(term: string): Promise<
   return { id: hits[0].id, name: shown(hits[0]) }
 }
 
+/**
+ * One lease, from however the rancher names it. Lists the places on a miss,
+ * because "no lease matching X" with nothing else is a dead end for somebody
+ * who has forgotten whether it is "Samelson" or "Samelson Lease".
+ */
+async function resolveLease(term: string): Promise<
+  { error: string } | { id: string; name: string; isHomeRanch: boolean }
+> {
+  const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '')
+  const t = norm(term)
+  if (!t) return { error: 'Which lease?' }
+
+  const { data, error } = await createAdminClient()
+    .from('leases').select('id, property_name, is_home_ranch')
+  if (error) return { error: error.message }
+
+  const leases = (data ?? []) as Array<{ id: string; property_name: string | null; is_home_ranch: boolean | null }>
+  const exact = leases.filter(l => norm(l.property_name ?? '') === t)
+  const loose = leases.filter(l => norm(l.property_name ?? '').includes(t))
+  const hits = exact.length ? exact : loose
+
+  if (hits.length === 0) {
+    return { error: `No lease matching "${term}". There is: ${leases.map(l => l.property_name).filter(Boolean).join(', ')}.` }
+  }
+  if (hits.length > 1) {
+    return { error: `"${term}" matches more than one: ${hits.map(l => l.property_name).join(', ')}. Which?` }
+  }
+  return { id: hits[0].id, name: hits[0].property_name ?? 'that lease', isHomeRanch: Boolean(hits[0].is_home_ranch) }
+}
+
 /** Re-read the drug from the library at write time — see create_treatment. */
 async function drugWithdrawal(brand: string) {
   const supabase = createAdminClient()
@@ -1443,6 +1473,30 @@ const recordCalving: WriteAction = {
       if (clash) return { error: `Tag ${calfTag} is already on the books.` }
     }
 
+    // A calving date that is not the calf's date of birth.
+    //
+    // event_date defaults to today, which is right for "she calved this
+    // morning" and wrong for a batch entered weeks later -- six of this
+    // ranch's calvings are stamped 2026-06-02 because that is the day somebody
+    // typed them in, one of them a calving from the previous March. Caught here
+    // the first time rather than found in the records a season later.
+    if (!calfTag && input.event_date == null) {
+      const { data: recent } = await createAdminClient()
+        .from('reproduction_events')
+        .select('event_date, animals!reproduction_events_calf_id_fkey(tag_number, dob)')
+        .eq('animal_id', found.animal.id)
+        .eq('event_type', 'calved')
+        .limit(1)
+      const prior = (recent ?? []) as unknown as Array<{ event_date: string }>
+      if (prior.length > 0) {
+        return {
+          error: `${label(found.animal)} already has a calving on file (${prior[0].event_date}). ` +
+                 'If this is a second calf, give the date she calved; if you meant to correct the ' +
+                 'one on file, use update_calving.',
+        }
+      }
+    }
+
     // Whose calf it is, said in the proposal. It follows the dam and nobody
     // chooses it, so the only chance to catch a cow filed under the wrong owner
     // is before the calf is on the books under that owner too.
@@ -1531,6 +1585,140 @@ const recordCalving: WriteAction = {
       confirmation: calfTag ? `Recorded — calf #${calfTag} is on the books.` : 'Calving recorded.',
       table: 'reproduction_events',
       rowId: (data as { id: string }).id,
+    }
+  },
+}
+
+/**
+ * Correct the date on a calving that is already recorded.
+ *
+ * Six of this ranch's calving events were stamped with the day somebody sat
+ * down to enter them rather than the day the calf hit the ground -- all six
+ * dated 2026-06-02, one of them #26 Yellow's calving from fifteen months
+ * earlier. The connector could read them and not touch them, so the only
+ * advice available was "fix it in BrandBook".
+ *
+ * Deliberately narrow: the DATE, and nothing else. Re-pointing a calving at a
+ * different calf, or deleting one, rewrites parentage, and a calving that
+ * looks like a duplicate is usually two real calvings a year apart -- which is
+ * exactly what #45 Yellow's pair turned out to be.
+ */
+const updateCalving: WriteAction = {
+  name: 'update_calving',
+  tier: 'operations',
+  description:
+    "Correct the date on a calving already on record. Use for 'that calving was the 15th of April, " +
+    "not June 2nd'. Give the cow, and the calf when she has more than one calving on file. " +
+    'Changes the date only — it cannot move a calving to a different calf or remove one.',
+  input: {
+    tag:           TAG,
+    ear_tag_color: COLOR,
+    calf_tag:      S('Which calving, by the calf, when the cow has several on file. Optional.'),
+    event_date:    D('The date she actually calved.'),
+  },
+  required: ['tag', 'event_date'],
+
+  async prepare(input, _ctx) {
+    const found = await resolveAnimal(str(input.tag) ?? '', str(input.ear_tag_color))
+    if ('error' in found) return { error: found.error }
+    const dam = found.animal
+
+    const when = str(input.event_date)
+    if (!isDate(when)) return { error: `"${input.event_date}" is not a date I can use. YYYY-MM-DD.` }
+
+    const supabase = createAdminClient()
+    const { data: eventRows } = await supabase
+      .from('reproduction_events')
+      .select('id, event_date, calf_id')
+      .eq('animal_id', dam.id)
+      .eq('event_type', 'calved')
+      .order('event_date')
+
+    const events = (eventRows ?? []) as Array<{ id: string; event_date: string; calf_id: string | null }>
+    if (events.length === 0) return { error: `${label(dam)} has no calving on record.` }
+
+    // Name the calves, so a cow with several calvings can be told apart by the
+    // only thing that distinguishes them to a person.
+    const calfIds = events.map(e => e.calf_id).filter((x): x is string => Boolean(x))
+    const calves = new Map<string, { tag: string; color: string | null; dob: string | null }>()
+    if (calfIds.length) {
+      const { data: calfRows } = await supabase
+        .from('animals').select('id, tag_number, ear_tag_color, dob').in('id', calfIds)
+      for (const c of (calfRows ?? []) as Array<{ id: string; tag_number: string; ear_tag_color: string | null; dob: string | null }>) {
+        calves.set(c.id, { tag: c.tag_number, color: c.ear_tag_color, dob: c.dob })
+      }
+    }
+    const calfLabel = (id: string | null) => {
+      const c = id ? calves.get(id) : null
+      return c ? `#${c.tag}${c.color ? ` ${c.color}` : ''}` : 'no calf linked'
+    }
+
+    let picked = events[0]
+    if (events.length > 1) {
+      const wanted = str(input.calf_tag)?.replace(/^#/, '').toLowerCase()
+      if (!wanted) {
+        return {
+          error: `${label(dam)} has ${events.length} calvings on file: ` +
+                 events.map(e => `${e.event_date} (${calfLabel(e.calf_id)})`).join(', ') +
+                 '. Which one, by the calf?',
+        }
+      }
+      const matches = events.filter(e => {
+        const c = e.calf_id ? calves.get(e.calf_id) : null
+        return c && c.tag.toLowerCase() === wanted
+      })
+      if (matches.length === 0) {
+        return {
+          error: `${label(dam)} has no calving on file for #${wanted}. She has: ` +
+                 events.map(e => `${e.event_date} (${calfLabel(e.calf_id)})`).join(', ') + '.',
+        }
+      }
+      if (matches.length > 1) return { error: `More than one of ${label(dam)}'s calvings is for #${wanted}.` }
+      picked = matches[0]
+    }
+
+    if (picked.event_date === when) {
+      return { error: `That calving is already dated ${when}. Nothing to change.` }
+    }
+
+    // The calf's own date of birth is the check that matters, and it is the one
+    // that would have caught all six of these.
+    const calf = picked.calf_id ? calves.get(picked.calf_id) : null
+    const dobNote = calf?.dob
+      ? calf.dob === when
+        ? ` — matches ${calfLabel(picked.calf_id)}'s date of birth`
+        : ` — NOTE ${calfLabel(picked.calf_id)} is recorded born ${calf.dob}, so one of the two is still wrong`
+      : ''
+
+    return {
+      summary:
+        `${label(dam)}'s calving of ${calfLabel(picked.calf_id)}: ${picked.event_date} → ${when}${dobNote}`,
+      payload: { event_id: picked.id, event_date: when, was: picked.event_date, label: `${label(dam)} — ${calfLabel(picked.calf_id)}` },
+    }
+  },
+
+  async execute(payload, ctx) {
+    if (!isUuid(payload.event_id))   return { error: 'That calving reference is not valid' }
+    if (!isDate(payload.event_date)) return { error: 'A calving needs a real date' }
+
+    // Re-filtered on the date it had at proposal time, so a calving somebody
+    // else corrected in the meantime is not quietly overwritten.
+    const { data, error } = await db(ctx)
+      .from('reproduction_events')
+      .update({ event_date: payload.event_date as string })
+      .eq('id', payload.event_id as string)
+      .eq('event_date', payload.was as string)
+      .select('id')
+
+    if (error) return { error: error.message }
+    if (((data ?? []) as unknown[]).length === 0) {
+      return { error: 'That calving is no longer dated what it was when this was prepared, so it was left alone.' }
+    }
+
+    return {
+      confirmation: `${str(payload.label) ?? 'That calving'} is now dated ${payload.event_date}.`,
+      table: 'reproduction_events',
+      rowId: payload.event_id as string,
     }
   },
 }
@@ -2213,6 +2401,255 @@ const createLease: WriteAction = {
       confirmation: `"${name}" added. Nothing is grazing it yet.`,
       table: 'leases',
       rowId: (data as { id: string }).id,
+    }
+  },
+}
+
+/**
+ * Cattle moved from one lease to another, on one date, in one step.
+ *
+ * This is how a move actually happens — they came off Burgess and went onto
+ * Samelson the same morning — and doing it as end_grazing then record_grazing
+ * is where the records go wrong. The Marissa move of Oct 2026 is the proof:
+ * twelve head were put onto Marissa and nobody closed Burgess, so every one of
+ * them grazed two leases at once for thirty-three days and both owners' shares
+ * of the quarter were inflated. Nothing refused it, and with no way to read
+ * grazing history back, nothing showed it either.
+ *
+ * THE DATE CONVENTION, which is the whole point of this action: the last day on
+ * the old lease and the first day on the new one are THE SAME DATE. Cattle are
+ * in one place on a given day. calcOverlapDays measures end minus start, so a
+ * row ending the 19th and the next beginning the 19th meet exactly -- no day
+ * counted twice, none lost. Writing "off on the 18th, on from the 19th" loses a
+ * day from both bills; writing an end date after the next start date bills it
+ * to two landowners. Neither is possible through here.
+ */
+const moveGrazing: WriteAction = {
+  name: 'move_grazing',
+  tier: 'operations',
+  description:
+    'Move cattle from one lease to another on a date — closes the old assignment and opens the new ' +
+    "one in a single step, with the dates meeting exactly. Use for 'the herd went to Samelson today', " +
+    "'moved Doug's nine from Burgess to the Vandermiller place on the 19th'. " +
+    'ALWAYS use this for a move rather than end_grazing followed by record_grazing: the last day on ' +
+    'the old lease and the first day on the new one are the same date, and doing it in two steps is ' +
+    'how cattle end up billed on two leases at once.',
+  input: {
+    from_lease: S('The lease they are leaving.'),
+    to_lease:   S('The lease they are going to.'),
+    move_date:  D('The day they moved. Defaults to today. Counts as their last day on the old lease and their first on the new one.'),
+    tags:       S('Tag numbers, comma separated. Add a colour to a shared number, e.g. "45 yellow". Omit to move everything on the old lease, or give owner for one person\'s.'),
+    owner:      S("Move only this owner's cattle. Optional."),
+    except:     S('Tag numbers to leave where they are, comma separated. Optional.'),
+    notes:      S('Anything worth keeping with the record.'),
+  },
+  required: ['from_lease', 'to_lease'],
+
+  async prepare(input, ctx) {
+    const supabase = createAdminClient()
+
+    const from = await resolveLease(str(input.from_lease) ?? '')
+    if ('error' in from) return { error: from.error }
+    const to = await resolveLease(str(input.to_lease) ?? '')
+    if ('error' in to) return { error: to.error }
+    if (from.id === to.id) return { error: `They are already on ${from.name}. Moving it to itself would do nothing.` }
+
+    const when = input.move_date == null ? ctx.today : input.move_date
+    if (!isDate(when)) return { error: `"${input.move_date}" is not a date I can use. YYYY-MM-DD.` }
+
+    let ownerId: string | null = null
+    let ownerName: string | null = null
+    if (str(input.owner)) {
+      const found = await resolveOwner(str(input.owner) ?? '')
+      if ('error' in found) return { error: found.error }
+      ownerId = found.id
+      ownerName = found.name
+    }
+
+    // Only what is OPEN on the old lease. A stay already closed is somebody's
+    // finished quarter and is never reopened or re-ended.
+    let q = supabase
+      .from('grazing_assignments')
+      .select('id, animal_id, start_date, owner_id, animals(tag_number, name, ear_tag_color, owner_id)')
+      .eq('lease_id', from.id)
+      .is('end_date', null)
+    if (ownerId) q = q.eq('owner_id', ownerId)
+
+    const { data: openRows, error } = await q
+    if (error) return { error: error.message }
+
+    type Row = {
+      id: string; animal_id: string; start_date: string | null; owner_id: string | null
+      animals: { tag_number: string; name: string | null; ear_tag_color: string | null; owner_id: string | null } | null
+    }
+    let open = (openRows ?? []) as unknown as Row[]
+
+    const shown = (r: Row) =>
+      `#${r.animals?.tag_number}${r.animals?.ear_tag_color ? ` ${r.animals.ear_tag_color}` : ''}`
+
+    if (open.length === 0) {
+      return {
+        error: ownerName
+          ? `${ownerName} has nothing on ${from.name} right now.`
+          : `Nothing is on ${from.name} right now, so there is nothing to move.`,
+      }
+    }
+
+    const tags = (str(input.tags) ?? '').split(',').map(s => s.trim()).filter(Boolean)
+    if (tags.length) {
+      const wanted = new Set(tags.map(t => t.replace(/^#/, '').toLowerCase()))
+      const matched = open.filter(r => wanted.has((r.animals?.tag_number ?? '').toLowerCase()))
+      const foundTags = new Set(matched.map(r => (r.animals?.tag_number ?? '').toLowerCase()))
+      const missing = [...wanted].filter(t => !foundTags.has(t))
+      if (missing.length) {
+        return {
+          error: `Not on ${from.name} right now: ${missing.map(t => `#${t}`).join(', ')}. ` +
+                 'Either they already came off or they were never put on.',
+        }
+      }
+      open = matched
+    }
+
+    // "Everything except the black steer" is how a whole-herd move gets said.
+    const except = (str(input.except) ?? '').split(',').map(s => s.trim()).filter(Boolean)
+    let held: Row[] = []
+    if (except.length) {
+      const skip = new Set(except.map(t => t.replace(/^#/, '').toLowerCase()))
+      held = open.filter(r => skip.has((r.animals?.tag_number ?? '').toLowerCase()))
+      const heldTags = new Set(held.map(r => (r.animals?.tag_number ?? '').toLowerCase()))
+      const unknown = [...skip].filter(t => !heldTags.has(t))
+      if (unknown.length) {
+        return { error: `Cannot hold back ${unknown.map(t => `#${t}`).join(', ')} — not on ${from.name} right now.` }
+      }
+      open = open.filter(r => !skip.has((r.animals?.tag_number ?? '').toLowerCase()))
+      if (open.length === 0) return { error: 'That holds back every one of them, so nothing would move.' }
+    }
+
+    // A move dated before an animal went on would make its stay negative.
+    const tooEarly = open.filter(r => r.start_date && r.start_date > when!)
+    if (tooEarly.length) {
+      const earliest = tooEarly.map(r => r.start_date!).sort()[0]
+      return {
+        error: `${tooEarly.map(shown).join(', ')} only went on ${from.name} later than ${when} ` +
+               `(earliest ${earliest}), so they cannot have left on that date.`,
+      }
+    }
+
+    // Already somewhere else on that day. Opening a second stay would put the
+    // animal on two leases at once -- the exact fault this action exists to
+    // stop, so it is checked rather than assumed.
+    const { data: elsewhereRows } = await supabase
+      .from('grazing_assignments')
+      .select('animal_id, lease_id, start_date, end_date, leases(property_name)')
+      .in('animal_id', open.map(r => r.animal_id))
+      .neq('lease_id', from.id)
+      .lte('start_date', when!)
+      .or(`end_date.is.null,end_date.gte.${when}`)
+
+    const elsewhere = (elsewhereRows ?? []) as unknown as Array<{
+      animal_id: string; lease_id: string; leases: { property_name: string | null } | null
+    }>
+    const clashing = elsewhere.filter(e => e.lease_id !== to.id)
+    if (clashing.length) {
+      const byId = new Map(open.map(r => [r.animal_id, shown(r)]))
+      const names = [...new Set(clashing.map(e =>
+        `${byId.get(e.animal_id) ?? 'one of them'} on ${e.leases?.property_name ?? 'another lease'}`))]
+      return {
+        error: `On ${when} these are already recorded somewhere else: ${names.join('; ')}. ` +
+               'Sort that stay out first, or the same animal grazes two leases at once.',
+      }
+    }
+    const alreadyThere = elsewhere.filter(e => e.lease_id === to.id).map(e => e.animal_id)
+    if (alreadyThere.length === open.length) {
+      return { error: `All of them are already recorded on ${to.name} on ${when}.` }
+    }
+
+    const moving = open.filter(r => !alreadyThere.includes(r.animal_id))
+
+    return {
+      summary:
+        `Move ${moving.length} head from ${from.name} to ${to.name} on ${when}` +
+        `${ownerName ? `, ${ownerName}'s` : ''} — ${moving.map(shown).join(', ')}.` +
+        `${held.length ? ` ${held.map(shown).join(', ')} stay${held.length === 1 ? 's' : ''} on ${from.name}.` : ''}` +
+        ` ${when} is their last day on ${from.name} and their first on ${to.name}.`,
+      payload: {
+        from_lease_id: from.id, from_lease_name: from.name,
+        to_lease_id: to.id, to_lease_name: to.name,
+        move_date: when, notes: str(input.notes),
+        rows: moving.map(r => ({
+          assignment_id: r.id,
+          animal_id: r.animal_id,
+          label: shown(r),
+          // Whose it was on that grass, carried onto the new stay. Read off the
+          // old assignment, not the animal: an animal that changed hands mid-
+          // stay must not have its finished days reattributed.
+          owner_id: r.owner_id ?? r.animals?.owner_id ?? null,
+        })),
+      },
+    }
+  },
+
+  async execute(payload, ctx) {
+    const rows = Array.isArray(payload.rows)
+      ? payload.rows as Array<{ assignment_id: string; animal_id: string; label: string; owner_id: string | null }>
+      : []
+    if (rows.length === 0) return { error: 'There are no cattle in that to move' }
+    if (!isUuid(payload.from_lease_id)) return { error: 'That lease reference is not valid' }
+    if (!isUuid(payload.to_lease_id))   return { error: 'That lease reference is not valid' }
+    if (!isDate(payload.move_date))     return { error: 'A move needs a real date' }
+
+    const when = payload.move_date as string
+    const supabase = db(ctx)
+
+    // Close first, open second, and re-filter on end_date null so a stay closed
+    // between the proposal and the yes is left exactly as it is.
+    const { data: closed, error: closeErr } = await supabase
+      .from('grazing_assignments')
+      .update({ end_date: when, removal_reason: `moved to ${str(payload.to_lease_name) ?? 'another lease'}` })
+      .in('id', rows.map(r => r.assignment_id))
+      .is('end_date', null)
+      .select('id, animal_id')
+
+    if (closeErr) return { error: closeErr.message }
+
+    const closedAnimals = new Set(((closed ?? []) as Array<{ animal_id: string }>).map(r => r.animal_id))
+    const moved = rows.filter(r => closedAnimals.has(r.animal_id))
+
+    if (moved.length === 0) {
+      return { error: 'Every one of those came off that lease already. Nothing was changed.' }
+    }
+
+    const { error: openErr } = await supabase.from('grazing_assignments').insert(
+      moved.map(r => ({
+        animal_id:  r.animal_id,
+        lease_id:   payload.to_lease_id as string,
+        owner_id:   r.owner_id,
+        start_date: when,
+        end_date:   null,
+        notes:      str(payload.notes),
+      })),
+    )
+
+    // The old stay is closed and the new one is not open: the animals are
+    // nowhere. Said plainly, with what to run, because a silent half-move is
+    // the state that quietly costs a landowner a quarter.
+    if (openErr) {
+      return {
+        error:
+          `Half done — they are off ${str(payload.from_lease_name)} as of ${when}, but putting them on ` +
+          `${str(payload.to_lease_name)} failed (${openErr.message}). They are on no lease right now. ` +
+          `Run record_grazing for ${moved.map(r => r.label).join(', ')} on ${str(payload.to_lease_name)} ` +
+          `from ${when} to finish it.`,
+      }
+    }
+
+    const skipped = rows.length - moved.length
+    return {
+      confirmation:
+        `${moved.length} head off ${str(payload.from_lease_name)} and onto ${str(payload.to_lease_name)} on ${when}.` +
+        `${skipped > 0 ? ` ${skipped} had already come off and were left alone.` : ''}`,
+      table: 'grazing_assignments',
+      rowId: null,
     }
   },
 }
@@ -2953,9 +3390,9 @@ export const WRITE_ACTIONS: readonly WriteAction[] = [
   // Health
   createTreatment, createHealthEvent,
   // Reproduction
-  recordBreeding, recordPregCheck, recordPregChecks, recordCalving, recordWeaning,
+  recordBreeding, recordPregCheck, recordPregChecks, recordCalving, updateCalving, recordWeaning,
   // Grazing — what the quarterly bill is built from
-  recordGrazing, endGrazing, createLease,
+  recordGrazing, moveGrazing, endGrazing, createLease,
   // The tank
   addStraws, recordTankService,
   // Day to day

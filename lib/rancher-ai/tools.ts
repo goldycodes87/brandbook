@@ -668,6 +668,203 @@ const ownerBill: RancherTool = {
   },
 }
 
+/**
+ * Where cattle have stood, and when.
+ *
+ * There was no way to read this. The only window onto grazing was whether a
+ * stay is open RIGHT NOW, inferred from what end_grazing refused — so the
+ * assistant guessed, and guessed wrong twice in one report: it said two animals
+ * had no open assignment on the home place when both did, and counted eleven
+ * head double-booked when it was all twelve.
+ *
+ * The overlap check is the point of it. Twelve head were put onto the Marissa
+ * lease in October and nobody closed their stay on Burgess, so each grazed two
+ * leases for thirty-three days and both owners' share of the quarter was
+ * inflated. Nothing in the system said so. Now a single call does.
+ */
+const grazingHistory: RancherTool = {
+  spec: {
+    name: 'grazing_history',
+    description:
+      'Where cattle have grazed and when — every stay, not just the open one. ' +
+      "Use for 'where has #45 been this year', 'who is on Samelson', 'what was on the home place in " +
+      "October', and ALWAYS before proposing a move, so the dates line up with what is on record. " +
+      'Reports any animal recorded on two leases at the same time, which is a fault worth raising: ' +
+      'it counts its days twice and inflates its owner’s share of the quarter.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        tag:           { type: 'string', description: 'One animal by tag number. Optional.' },
+        ear_tag_color: { type: 'string', description: 'Which one, when a tag number is shared.' },
+        lease:         { type: 'string', description: 'One lease by name. Optional.' },
+        owner:         { type: 'string', description: 'One owner, as the rancher says it. Optional.' },
+        when:          { type: 'string', description: "Period to cover: 'Q4', 'October', '2026-10', 'next 30 days'. Omit for everything on file." },
+        open_only:     { type: 'boolean', description: 'Only stays that have not ended. Default false.' },
+      },
+    },
+  },
+  async run(input, ctx) {
+    const supabase = createAdminClient()
+    const labels = await ownerLabels(supabase)
+
+    let range: { start: string; end: string; label: string } | null = null
+    if (str(input.when)) {
+      range = resolveRange(str(input.when), ctx.today)
+      if (!range) return { note: `I could not read "${str(input.when)}" as a time period.` }
+    }
+
+    let animalId: string | null = null
+    let animalName = ''
+    if (str(input.tag)) {
+      const tag = str(input.tag).replace(/^#/, '')
+      let q = supabase.from('animals').select('id, tag_number, ear_tag_color').ilike('tag_number', tag)
+      if (str(input.ear_tag_color)) q = q.ilike('ear_tag_color', str(input.ear_tag_color))
+      const { data } = await q
+      const hits = (data ?? []) as Array<{ id: string; tag_number: string; ear_tag_color: string | null }>
+      if (hits.length === 0) return { note: `No animal matching "${str(input.tag)}".` }
+      if (hits.length > 1) {
+        return {
+          note: `More than one animal wears #${tag}. Which colour?`,
+          candidates: hits.map(h => `#${h.tag_number}${h.ear_tag_color ? ` ${h.ear_tag_color}` : ''}`),
+        }
+      }
+      animalId = hits[0].id
+      animalName = `#${hits[0].tag_number}${hits[0].ear_tag_color ? ` ${hits[0].ear_tag_color}` : ''}`
+    }
+
+    let leaseId: string | null = null
+    let leaseName = ''
+    if (str(input.lease)) {
+      const { data } = await supabase.from('leases').select('id, property_name')
+      const leases = (data ?? []) as Array<{ id: string; property_name: string | null }>
+      const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '')
+      const needle = norm(str(input.lease))
+      const hits = leases.filter(l => norm(l.property_name ?? '').includes(needle))
+      if (hits.length === 0) {
+        return { note: `No lease matching "${str(input.lease)}". There is: ${leases.map(l => l.property_name).filter(Boolean).join(', ')}.` }
+      }
+      if (hits.length > 1) return { note: `"${str(input.lease)}" matches: ${hits.map(l => l.property_name).join(', ')}. Which?` }
+      leaseId = hits[0].id
+      leaseName = hits[0].property_name ?? ''
+    }
+
+    let ownerId: string | null = null
+    let ownerName = ''
+    let ownerIsRanch = false
+    if (str(input.owner)) {
+      const { match, candidates } = await matchOwner(supabase, str(input.owner))
+      if (!match) {
+        return candidates.length
+          ? { note: `More than one owner matches "${str(input.owner)}"`, candidates: candidates.map(ownerLabel) }
+          : { note: `No owner matches "${str(input.owner)}"` }
+      }
+      ownerId = match.id
+      ownerName = ownerLabel(match)
+      ownerIsRanch = ownedByRanch(match)
+    }
+
+    let q = supabase
+      .from('grazing_assignments')
+      .select('id, animal_id, lease_id, start_date, end_date, owner_id, removal_reason, ' +
+              'animals(tag_number, ear_tag_color, sex, weaning_date, owner_id, status), leases(property_name)')
+      .order('start_date', { ascending: false })
+      .limit(500)
+
+    if (animalId)       q = q.eq('animal_id', animalId)
+    if (leaseId)        q = q.eq('lease_id', leaseId)
+    if (input.open_only) q = q.is('end_date', null)
+    // The window test is "did the stay overlap it", not "did it start in it" —
+    // a stay that began in July and is still open was there in December.
+    if (range) {
+      q = q.lte('start_date', range.end).or(`end_date.is.null,end_date.gte.${range.start}`)
+    }
+
+    const { data, error } = await q
+    if (error) return { error: error.message }
+
+    type Row = {
+      id: string; animal_id: string; lease_id: string | null
+      start_date: string; end_date: string | null; owner_id: string | null; removal_reason: string | null
+      animals: { tag_number: string; ear_tag_color: string | null; sex: string | null; weaning_date: string | null; owner_id: string | null; status: string | null } | null
+      leases: { property_name: string | null } | null
+    }
+    let rows = (data ?? []) as unknown as Row[]
+
+    if (ownerId) {
+      rows = rows.filter(r => {
+        const key = r.owner_id ?? r.animals?.owner_id ?? null
+        return key === ownerId || (ownerIsRanch && key === null)
+      })
+    }
+
+    const shown = (r: Row) =>
+      `#${r.animals?.tag_number}${r.animals?.ear_tag_color ? ` ${r.animals.ear_tag_color}` : ''}`
+
+    // Two stays on different leases covering the same day. This is a fault, not
+    // a quirk: the animal's days are counted on both, so its owner pays twice
+    // over for that stretch and everybody else's share is diluted.
+    const overlaps: string[] = []
+    const byAnimal = new Map<string, Row[]>()
+    for (const r of rows) {
+      byAnimal.set(r.animal_id, [...(byAnimal.get(r.animal_id) ?? []), r])
+    }
+    for (const stays of byAnimal.values()) {
+      for (let i = 0; i < stays.length; i++) {
+        for (let j = i + 1; j < stays.length; j++) {
+          const a = stays[i], b = stays[j]
+          if (a.lease_id === b.lease_id) continue
+          const aEnd = a.end_date ?? '9999-12-31'
+          const bEnd = b.end_date ?? '9999-12-31'
+          // Touching at a single date is a move, not an overlap: the last day on
+          // one lease IS the first day on the next.
+          if (a.start_date < bEnd && b.start_date < aEnd) {
+            overlaps.push(
+              `${shown(a)} is on ${a.leases?.property_name} (${a.start_date} to ${a.end_date ?? 'still on'}) ` +
+              `and ${b.leases?.property_name} (${b.start_date} to ${b.end_date ?? 'still on'}) at the same time`,
+            )
+          }
+        }
+      }
+    }
+
+    return {
+      period: range?.label ?? 'everything on file',
+      animal: animalName || undefined,
+      lease:  leaseName || undefined,
+      owner:  ownerName || undefined,
+      count:  rows.length,
+      stays: rows.map(r => ({
+        animal: shown(r),
+        animal_status: r.animals?.status,
+        lease:  r.leases?.property_name ?? 'unknown lease',
+        from:   r.start_date,
+        to:     r.end_date ?? 'still on',
+        days:   Math.max(0, Math.round(
+          (new Date(`${r.end_date ?? ctx.today}T00:00:00Z`).getTime()
+            - new Date(`${r.start_date}T00:00:00Z`).getTime()) / 86400000)),
+        // Whose it was on that grass, which is what the bill uses — not whose
+        // it is today.
+        owner_then: r.owner_id
+          ? (labels.byId.get(r.owner_id) ?? 'unknown owner')
+          : (r.animals?.owner_id ? (labels.byId.get(r.animals.owner_id) ?? 'unknown owner') : labels.ranch),
+        came_off_because: r.removal_reason || undefined,
+        // A calf on its dam bills as one unit with her and adds no days of its
+        // own, so a stay that looks uncounted may be correct.
+        pair_calf: r.animals?.sex?.toLowerCase() === 'calf' && !r.animals?.weaning_date ? true : undefined,
+      })),
+      double_booked: overlaps.length
+        ? {
+            note: 'These are recorded on two leases at once. Their days count twice, which inflates ' +
+                  'that owner’s share of the quarter. Worth raising before any new move is proposed.',
+            rows: [...new Set(overlaps)],
+          }
+        : undefined,
+      note: rows.length === 0 ? 'No grazing on record for that.' : undefined,
+      truncated: rows.length === 500 ? 'Only the 500 most recent stays are listed.' : undefined,
+    }
+  },
+}
+
 const findContact: RancherTool = {
   spec: {
     name: 'find_contact',
@@ -1698,6 +1895,7 @@ export const RANCHER_TOOLS: RancherTool[] = [
   tankStatus,
   expenseSummary,
   listExpenses,
+  grazingHistory,
   listReminders,
   searchSires,
   ...proposeTools,
