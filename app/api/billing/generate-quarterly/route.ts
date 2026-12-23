@@ -9,6 +9,8 @@ import { grazingForQuarter } from '@/lib/lease-calculations'
 import { buildExpenseSections, invoiceTotal, type LineItem } from '@/lib/invoice-line-items'
 
 /** Last day of the quarter a date falls in. Grazing lines are keyed by first day. */
+const money = (n: number) => `$${n.toFixed(2)}`
+
 function quarterEndOf(start: string): string {
   const d = new Date(`${start}T00:00:00Z`)
   const end = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 3, 0))
@@ -126,7 +128,7 @@ export async function POST(req: NextRequest) {
       lineItems.push({
         description:
           `Grazing Per Head/Month — ${part.label}, weaned ${fmtDate(part.weanedOn)} ` +
-          `(${part.months} of 3 months)`,
+          `(${part.months} of 3 months, prorated from the weaning date)`,
         quantity:   part.months,
         unit_price: Number(monthlyRate),
         amount:     part.amount,
@@ -242,9 +244,12 @@ export async function POST(req: NextRequest) {
 
       for (const part of priced.partCharges) {
         catchUpLines.push({
+          // The quantity column is months, and nothing on the page says so
+          // unless the description does.
           description:
             `Weaned calf on ${fmtDate(part.weanedOn)}, grazing prorated from ` +
-            `${fmtDate(part.weanedOn)} to ${fmtDate(qEnd)}. ${part.label}`,
+            `${fmtDate(part.weanedOn)} to ${fmtDate(qEnd)}. ${part.label} — ` +
+            `${part.months} months at ${money(Number(monthlyRate))}/head/month`,
           quantity:    part.months,
           unit_price:  Number(monthlyRate),
           amount:      part.amount,

@@ -4,7 +4,10 @@ import { buildAllocationReport } from '@/lib/expense-allocation-report'
 import { asAnimalSex, asAnimalStatus } from '@/lib/db-enums'
 import { WRITE_ACTIONS, toolSpecFor } from '@/lib/rancher-ai/write-actions'
 import { GESTATION_DAYS, CALVING_LEAD_DAYS } from '@/lib/preg-check-followup'
-import { grazingForQuarter as quarterGrazingFee } from '@/lib/lease-calculations'
+import {
+  grazingForQuarter as quarterGrazingFee,
+  calcOverlapDays, calcAnimalCost, calcPeriodLevelCost, getRateLabel,
+} from '@/lib/lease-calculations'
 import {
   adjustEpd, AB_TRAITS, TRAIT_LABEL, TRAIT_COLUMN,
   TABLE_EDITION, TABLE_SOURCE, TABLE_URL, type AbTrait,
@@ -887,6 +890,177 @@ const grazingHistory: RancherTool = {
         : undefined,
       note: rows.length === 0 ? 'No grazing on record for that.' : undefined,
       truncated: rows.length === 500 ? 'Only the 500 most recent stays are listed.' : undefined,
+    }
+  },
+}
+
+/**
+ * What a stretch of somebody else's grass will cost.
+ *
+ * The other direction of money from owner_bill: this is what the RANCH owes a
+ * landowner, not what an owner owes the ranch. They are different rates on
+ * different bases — Samelson and Vandermiller are $30/head, Marissa is $1/head
+ * /day, the home place is $30/head/month — and reading one as the other is an
+ * easy and expensive mistake.
+ *
+ * Asked before the cattle move, so the money can be put aside: "if I run
+ * twenty head on Samelson from 5 January and pull them 15 March, what do I owe
+ * Linda?" Several stretches in one answer, because a season is usually on,
+ * off, and back on again.
+ *
+ * Writes NOTHING. No grazing record is created, nothing is scheduled, and the
+ * herd is not touched — it is arithmetic on dates the rancher is still
+ * thinking about.
+ */
+const leaseEstimate: RancherTool = {
+  spec: {
+    name: 'lease_estimate',
+    description:
+      'What the ranch will OWE A LANDOWNER for running cattle on their ground over dates that have ' +
+      "not happened yet. Use for 'what will Samelson cost me if I put 20 head on in January and pull " +
+      "them in March', 'how much should I set aside for Marissa'. Takes several stretches at once, " +
+      'for cattle going on and coming off and going back. ' +
+      'This is money the ranch PAYS OUT — the opposite direction from owner_bill, which is what an ' +
+      'owner owes the ranch. It is an estimate only: nothing is recorded, no cattle are moved, and ' +
+      'no grazing record is created.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        lease: { type: 'string', description: "Whose ground, e.g. 'Samelson', 'Marissa'." },
+        periods: {
+          type: 'array',
+          description: 'Each stretch the cattle are on. Several for a season that comes and goes.',
+          items: {
+            type: 'object',
+            properties: {
+              start: { type: 'string', description: 'First day on, YYYY-MM-DD.' },
+              end:   { type: 'string', description: 'Last day on, YYYY-MM-DD. Leave out for an open-ended stretch and give `through`.' },
+              head:  { type: 'number', description: 'How many head. Omit to use the number currently on the place.' },
+            },
+            required: ['start'],
+          },
+        },
+        through: { type: 'string', description: 'Reckon an open-ended stretch up to this date, YYYY-MM-DD.' },
+        head:    { type: 'number', description: 'Head count for every stretch that does not name its own.' },
+      },
+      required: ['lease', 'periods'],
+    },
+  },
+  async run(input, ctx) {
+    const supabase = createAdminClient()
+
+    const term = str(input.lease)
+    const { data: leaseRows } = await supabase
+      .from('leases')
+      .select('id, property_name, landowner_name, rate_type, rate_per_head, rate_per_acre, ' +
+              'rate_per_aum, flat_rate, acreage, is_home_ranch')
+    const leases = (leaseRows ?? []) as unknown as Array<{
+      id: string; property_name: string | null; landowner_name: string | null
+      rate_type: string | null; rate_per_head: number | null; rate_per_acre: number | null
+      rate_per_aum: number | null; flat_rate: number | null; acreage: number | null
+      is_home_ranch: boolean | null
+    }>
+    const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '')
+    const hits = leases.filter(l => norm(l.property_name ?? '').includes(norm(term)))
+    if (hits.length === 0) {
+      return { note: `No lease matching "${term}". There is: ${leases.map(l => l.property_name).filter(Boolean).join(', ')}.` }
+    }
+    if (hits.length > 1) return { note: `"${term}" matches: ${hits.map(l => l.property_name).join(', ')}. Which?` }
+    const lease = hits[0]
+
+    const rateType = lease.rate_type
+    const perHead  = Number(lease.rate_per_head) || 0
+    const perAcre  = Number(lease.rate_per_acre) || 0
+    const perAum   = Number(lease.rate_per_aum)  || 0
+    const flat     = Number(lease.flat_rate)     || 0
+    const acreage  = Number(lease.acreage)       || 0
+
+    if (!rateType) {
+      return { note: `${lease.property_name} has no rate set, so there is nothing to reckon with. Add one first.` }
+    }
+    // per_acre and flat do not vary with head, and per_acre needs an acreage.
+    if (rateType === 'per_acre' && acreage <= 0) {
+      return {
+        note: `${lease.property_name} is priced per acre but has no acreage recorded, so it would ` +
+              'come to nothing. Put the acreage on the lease, or correct the rate type.',
+      }
+    }
+
+    // How many head to reckon with, when a stretch does not say.
+    const { count: onNow } = await supabase
+      .from('grazing_assignments')
+      .select('id', { count: 'exact', head: true })
+      .eq('lease_id', lease.id)
+      .is('end_date', null)
+
+    const defaultHead = num(input.head) ?? (onNow ?? 0)
+
+    const raw = Array.isArray(input.periods) ? input.periods : []
+    if (raw.length === 0) return { note: 'Give at least one stretch — a start date, and an end date if you have one.' }
+
+    const through = str(input.through)
+    if (through && !isDate(through)) return { note: `"${through}" is not a date I can use. YYYY-MM-DD.` }
+
+    const rows: Array<Record<string, unknown>> = []
+    let total = 0
+
+    for (const p of raw as Array<Record<string, unknown>>) {
+      const start = str(p.start)
+      if (!isDate(start)) return { note: `"${p.start}" is not a date I can use. YYYY-MM-DD.` }
+
+      const endGiven = str(p.end)
+      if (endGiven && !isDate(endGiven)) return { note: `"${p.end}" is not a date I can use. YYYY-MM-DD.` }
+      const end = endGiven || through
+      if (!end) {
+        return { note: `The stretch from ${start} has no end date. Give one, or pass \`through\` to reckon it up to a date.` }
+      }
+      if (end < start) return { note: `That stretch ends before it starts — ${start} to ${end}.` }
+
+      const head = num(p.head) ?? defaultHead
+      if (head <= 0) {
+        return { note: `How many head for the stretch from ${start}? Nothing is on ${lease.property_name} right now, so there is no count to borrow.` }
+      }
+
+      const days = calcOverlapDays(start, end, start, end)
+
+      // Per-head bases multiply by the count; per-acre and flat do not care
+      // how many are standing on it.
+      const perAnimal = calcAnimalCost(days, 'cow', rateType, rateType === 'per_aum' ? perAum : perHead)
+      const periodLevel = calcPeriodLevelCost(days, rateType, rateType === 'per_acre' ? perAcre : flat, acreage)
+      const cost = Math.round((perAnimal * head + periodLevel) * 100) / 100
+      total += cost
+
+      rows.push({
+        from: start,
+        to: end,
+        days,
+        head: periodLevel > 0 && perAnimal === 0 ? 'not charged by head' : head,
+        cost: money(cost),
+      })
+    }
+
+    return {
+      lease: lease.property_name,
+      landowner: lease.landowner_name ?? 'not recorded',
+      rate: getRateLabel(rateType, {
+        rate_per_head: perHead, rate_per_acre: perAcre, rate_per_aum: perAum,
+        flat_rate: flat, acreage,
+      }),
+      periods: rows,
+      total: money(Math.round(total * 100) / 100),
+      // The home place is Grant's own ground, so an estimate against it is a
+      // cost to himself, which is worth saying before he sets money aside.
+      note: lease.is_home_ranch
+        ? `${lease.property_name} is the home place — this is what it would cost on paper, not money going to anybody else.`
+        : undefined,
+      estimate_only:
+        'Nothing has been recorded. No cattle were moved and no grazing record was created — ' +
+        'use propose_move_grazing when they actually go.',
+      // An AUM rate weights by class of animal, and a bare head count cannot.
+      caveat: rateType === 'per_aum'
+        ? 'Reckoned at one animal unit a head. A bull counts 1.5 and a yearling 0.75, so the real ' +
+          'figure moves with what is actually turned out.'
+        : undefined,
     }
   },
 }
@@ -1922,6 +2096,7 @@ export const RANCHER_TOOLS: RancherTool[] = [
   expenseSummary,
   listExpenses,
   grazingHistory,
+  leaseEstimate,
   listReminders,
   searchSires,
   ...proposeTools,
