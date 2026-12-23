@@ -26,7 +26,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { grazingForQuarter } from '@/lib/lease-calculations'
 import { loadOwnerHerd } from '@/lib/animal-shares'
 import { fmtDate } from '@/lib/format'
-import { loadHoldings, must, LEFT_AS } from '@/lib/ownership-history'
+import { loadHoldings, must, LEFT_AS, paidLedger, quarterEndOf, runsOf } from '@/lib/ownership-history'
 import type { LineItem } from '@/lib/invoice-line-items'
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -45,13 +45,6 @@ const DAY = 86_400_000
 const ms  = (d: string) => new Date(`${d}T00:00:00Z`).getTime()
 const iso = (t: number) => new Date(t).toISOString().slice(0, 10)
 
-/** Last day of the quarter a date falls in. Grazing lines are keyed by first day. */
-export function quarterEndOf(start: string): string {
-  const d = new Date(`${start}T00:00:00Z`)
-  const end = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 3, 0))
-  return end.toISOString().slice(0, 10)
-}
-
 /**
  * Catch-up lines for every finished quarter before `billingQuarterStart`.
  * Empty when the owner is square, which is the ordinary case.
@@ -64,19 +57,18 @@ export async function grazingCatchUp(
 ): Promise<LineItem[]> {
   if (monthlyRate <= 0) return []
 
-  const { data: priorRows } = await supabase
+  // A failed read here would look like nothing had ever been charged.
+  const prior = must<{ line_items: unknown }>(await supabase
     .from('invoices')
     .select('line_items')
     .eq('owner_id', ownerId)
-    .neq('status', 'void')
-
-  const prior = (priorRows ?? []) as unknown as Array<{ line_items: unknown }>
+    .neq('status', 'void'))
+  const ledger = paidLedger(prior)
 
   // Quarters this owner has been billed grazing for, and the animals already
   // charged against each -- whether in-quarter or by an earlier catch-up.
   const billedQuarters = new Set<string>()
   const chargedAnimals = new Map<string, Set<string>>()
-  const chargedIds = new Map<string, Set<string>>()
   // Quarters with a grazing line that does not say whose head it was, so an
   // animal missing from the names is not proof it went uncharged.
   const unnamed = new Set<string>()
@@ -86,9 +78,6 @@ export async function grazingCatchUp(
       if (!l.grazing_for) continue
       billedQuarters.add(l.grazing_for)
       if (!l.grazing_head && !l.grazing_credit) unnamed.add(l.grazing_for)
-      const ids = chargedIds.get(l.grazing_for) ?? new Set<string>()
-      for (const h of l.grazing_head ?? []) ids.add(h.id)
-      chargedIds.set(l.grazing_for, ids)
       if (l.weaned_calf) {
         const set = chargedAnimals.get(l.grazing_for) ?? new Set<string>()
         set.add(l.weaned_calf)
@@ -104,7 +93,7 @@ export async function grazingCatchUp(
 
     if (qStart >= SETTLED_FROM) {
       out.push(...await uncharged(supabase, ownerId, qStart, qEnd, monthlyRate,
-        chargedIds.get(qStart) ?? new Set(), unnamed.has(qStart)))
+        ledger.on, unnamed.has(qStart)))
       continue
     }
 
@@ -185,30 +174,34 @@ export async function grazingCatchUp(
 }
 
 /**
- * Animals that ate this owner's grass in a quarter and are on no line for it.
+ * Days this owner had an animal, or a share of one, that he has not paid for.
  *
  * Works from who held what on each day, not from the herd as it stands now. The
  * herd now is exactly where the money went missing: a calf weaned in February
  * and sold in March is in nobody's herd by the April invoice, an animal bought
  * from another owner here looks as if it had always been there, and one that
  * arrived on the 30th after invoices went out on the 28th missed the quarter.
+ * A half owner who buys the other half owes the second half from that day.
  */
 async function uncharged(
   supabase: DB, ownerId: string, qStart: string, qEnd: string, rate: number,
-  charged: Set<string>, unnamed: boolean,
+  paidOn: ReturnType<typeof paidLedger>['on'], unnamed: boolean,
 ): Promise<LineItem[]> {
-  const [stayRes, shareRes] = await Promise.all([
+  const [ownRes, stayRes, shareRes] = await Promise.all([
+    // In his name now, in case the grazing never changed over when it was bought.
+    supabase.from('animals').select('id').eq('owner_id', ownerId),
     supabase.from('grazing_assignments').select('animal_id, end_date')
       .eq('owner_id', ownerId).lte('start_date', qEnd),
     supabase.from('animal_shares').select('animal_id, effective_to')
       .eq('owner_id', ownerId).lte('effective_from', qEnd),
   ])
   const ids = [...new Set([
+    ...must<{ id: string }>(ownRes).map(a => a.id),
     ...must<{ animal_id: string; end_date: string | null }>(stayRes)
       .filter(s => !s.end_date || s.end_date >= qStart).map(s => s.animal_id),
     ...must<{ animal_id: string; effective_to: string | null }>(shareRes)
       .filter(s => !s.effective_to || s.effective_to >= qStart).map(s => s.animal_id),
-  ])].filter(id => !charged.has(id))
+  ])]
   if (ids.length === 0) return []
 
   const { data: damRows, error } = await supabase.from('animals').select('dam_id').in('id', ids)
@@ -230,47 +223,56 @@ async function uncharged(
     const onDam = (day: string) =>
       Boolean(a.dam_id) && (a.weaning_date ? day < a.weaning_date : isCalf) && held(ownerId, a.dam_id!, day) > 0
 
-    let from: string | null = null, to = '', days = 0, parts = 0
-    for (let t = ms(qStart); t <= ms(qEnd); t += DAY) {
-      const day = iso(t)
-      if (day < arrived || onDam(day)) continue
-      const part = held(ownerId, id, day)
-      if (part <= 0) continue
-      from ??= day
-      to = day; days++; parts += part
+    const label = `#${a.tag_number}${a.ear_tag_color ? ` ${a.ear_tag_color}` : ''}`
+    const last  = lastDay(id)
+
+    const runs = runsOf(qStart, qEnd, day => ({
+      part: day < arrived || onDam(day) ? 0 : held(ownerId, id, day) - paidOn(id, day).share,
+      rate,
+    }))
+    for (const { from, to, days, part } of runs) {
+      // Billable from the first day, and the invoice does not name its head: it
+      // was almost certainly in the count.
+      if (from === qStart && unnamed) continue
+
+      const amount = Math.round((days * part / quarterDays) * 3 * rate * 100) / 100
+      if (amount < 0.01) continue
+
+      const months = Math.round((days / quarterDays) * 3 * 100) / 100
+      const dayBefore = iso(ms(from) - DAY)
+      const had = dayBefore < arrived ? 0 : held(ownerId, id, dayBefore)
+      const has = held(ownerId, id, from)
+      const pct = (n: number) => `${Math.round(n * 1000) / 10}%`
+
+      const why =
+        a.weaning_date === from || (a.weaning_date && a.weaning_date < from && from === qStart && a.weaning_date > iso(ms(qStart) - 31 * DAY))
+          ? `Weaned calf on ${fmtDate(a.weaning_date)}`
+          : from > qStart && a.dam_id && from !== arrived && onDam(dayBefore)
+            ? `Calf on its own from ${fmtDate(from)}, its dam gone`
+            : had > 0 && Math.abs(has - had) > 0.001
+              ? `Share went from ${pct(had)} to ${pct(has)} on ${fmtDate(from)}`
+              : from === qStart
+                ? (paidOn(id, from).share > 0 ? 'Share short on the invoice for the quarter' : 'Not on the invoice for the quarter')
+                : `Joined the herd on ${fmtDate(from)}`
+
+      // Why it stops short of the quarter's end. A change of share needs no
+      // word here: the next line says it.
+      const stopped = to >= qEnd ? ''
+        : last === to ? `${LEFT_AS[a.status ?? ''] ?? 'left'} ${fmtDate(to)}, `
+        : held(ownerId, id, iso(ms(to) + DAY)) <= 0 ? `changed hands ${fmtDate(to)}, ` : ''
+
+      out.push({
+        description:
+          `${why}, ${stopped}grazing prorated from ${fmtDate(from)} to ${fmtDate(to)}. ${label} — ` +
+          `${months} months at ${money(rate)}/head/month` + (part < 0.999 ? `, ${pct(part)} share` : ''),
+        quantity:     months,
+        unit_price:   rate,
+        amount,
+        grazing_for:  qStart,
+        weaned_calf:  label,
+        grazing_head: [{ id, label, share: part, from, ...(to < qEnd ? { to } : {}) }],
+      })
     }
-    if (!from) continue
-    // Billable from the first day, and the invoice does not name its head: it
-    // was almost certainly in the count.
-    if (from === qStart && unnamed) continue
-
-    const amount = Math.round((parts / quarterDays) * 3 * rate * 100) / 100
-    if (amount < 0.01) continue
-
-    const label  = `#${a.tag_number}${a.ear_tag_color ? ` ${a.ear_tag_color}` : ''}`
-    const months = Math.round((days / quarterDays) * 3 * 100) / 100
-    const share  = held(ownerId, id, to)
-    const last   = lastDay(id)
-    const why =
-      a.weaning_date === from || (a.weaning_date && a.weaning_date < from && from === qStart && a.weaning_date > iso(ms(qStart) - 31 * DAY))
-        ? `Weaned calf on ${fmtDate(a.weaning_date)}`
-        : from !== arrived && a.dam_id && from > qStart && onDam(iso(ms(from) - DAY))
-          ? `Calf on its own from ${fmtDate(from)}, its dam gone`
-          : from === qStart ? 'Not on the invoice for the quarter' : `Joined the herd on ${fmtDate(from)}`
-
-    out.push({
-      description:
-        `${why}, ${to < qEnd ? `${last === to ? LEFT_AS[a.status ?? ''] ?? 'left' : 'changed hands'} ${fmtDate(to)}, ` : ''}` +
-        `grazing prorated from ${fmtDate(from)} to ${fmtDate(to)}. ${label} — ` +
-        `${months} months at ${money(rate)}/head/month` +
-        (share < 1 ? `, ${Math.round(share * 1000) / 10}% share` : ''),
-      quantity:     months,
-      unit_price:   rate,
-      amount,
-      grazing_for:  qStart,
-      weaned_calf:  label,
-      grazing_head: [{ id, label, share, from, ...(to < qEnd ? { to } : {}) }],
-    })
   }
   return out
 }

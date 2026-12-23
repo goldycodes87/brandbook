@@ -40,6 +40,8 @@ export type LineItem = {
   grazing_head?: Array<{ id: string; label: string; share: number; from: string; /** Last day charged, when short of the quarter's end. */ to?: string }>
   /** On a credit line: the animal it is for, so it is never credited twice. */
   grazing_credit?: string
+  /** The days and share that credit gives back, so they are never given back twice. */
+  grazing_credit_days?: { from: string; to: string; share: number }
 }
 
 /**
